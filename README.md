@@ -6,18 +6,33 @@
 
 <p align="center">
   <b>Part of the <a href="https://github.com/QCivilTools">QCivilTools</a> QGIS plugin suite</b><br/>
-  Automated two-phase watershed delineation powered by WhiteboxTools — no command line required.
+  Automated two-phase watershed delineation with WhiteboxTools, TauDEM or GRASS GIS — no command line required.
 </p>
 
 ---
 
 ## Overview
 
-**QCT Watershed Delineation** is a QGIS plugin that automates the full watershed delineation workflow from a raw DEM through to subbasin polygons and flow path analysis. It runs WhiteboxTools (WBT) behind the scenes so you work entirely within the QGIS interface.
+**QCT Watershed Delineation** is a QGIS plugin that automates the full watershed delineation workflow from a raw DEM through to subbasin polygons and flow path analysis. It runs your chosen engine behind the scenes so you work entirely within the QGIS interface.
 
 The workflow is split into two phases so you can inspect intermediate results before committing to a full delineation.
 
 > ✅ All output files share the **same CRS as the input DEM** — no manual reprojection needed.
+> ✅ Works in **any CRS** (metres, feet, US survey feet, geographic). Areas and lengths are measured through the CRS and match the QGIS Identify tool — see [Coordinate reference systems](#coordinate-reference-systems).
+
+---
+
+## Processing Engines
+
+Select the engine with the **WBT | TauDEM | GRASS** buttons in the plugin.
+
+| Engine | Status | Notes |
+|---|---|---|
+| **WhiteboxTools (WBT)** | ✅ Recommended | Fastest, full output |
+| **TauDEM** | ✅ Recommended | Full output. Needs TauDEM and MS-MPI (`mpiexec`); set the TauDEM folder and the `mpiexec` path in the plugin |
+| **GRASS GIS** | ⚠️ Limited | Set the GRASS folder in the plugin. Stream vectorisation can show gaps on diagonal reaches, and the longest flow path may not be the true longest on flat terrain. Use WBT or TauDEM for production work |
+
+Output file names keep the `WBT_` prefix whichever engine is used.
 
 ---
 
@@ -28,14 +43,15 @@ The workflow is split into two phases so you can inspect intermediate results be
 | 3.16 LTR | ✅ Supported (minimum) |
 | 3.22, 3.28, 3.34 LTR | ✅ Supported |
 | 3.36, 3.40, 3.44 | ✅ Supported |
-| 3.x on Windows / Linux / macOS | ✅ Supported |
+| **4.x (Qt6)** | ✅ Supported from v1.1.0 |
+| Windows / Linux / macOS | ✅ Supported |
 | QGIS 2.x | ❌ Not supported |
 
 ---
 
 ## Installing WhiteboxTools
 
-WhiteboxTools (WBT) is a separate free binary that must be installed before running the plugin.
+WhiteboxTools (WBT) is a separate free binary that must be installed before running the plugin with the WBT engine. TauDEM and GRASS users can skip this section.
 
 ### Option A — Bundled ZIP (recommended)
 
@@ -81,15 +97,15 @@ Leave the field blank to auto-detect from:
 4. The plugin appears under **QCivilTools → Watershed Delineation** in the menu bar.
 
 ### From QGIS Plugin Repository
-> Coming soon — submission in progress.
+Search for **QCT Watershed Delineation** in **Plugins → Manage and Install Plugins**.
 
 ---
 
 ## Quick Start
 
-1. Load a DEM raster into your QGIS project (must be in a **projected CRS**, e.g. NZTM2000 EPSG:2193).
+1. Load a DEM raster into your QGIS project (any CRS, e.g. NZTM2000 EPSG:2193). The DEM can also be picked from a file, including a `.zip` (extracted automatically).
 2. Open **QCivilTools → Watershed Delineation**.
-3. **Phase 1 tab**: Select your DEM, set the output directory, configure the stream threshold, and click **▶ Run Phase 1**.
+3. **Phase 1 tab**: Select your DEM and engine, configure the stream threshold, and click **▶ Run Phase 1**. The output directory is optional: if left blank, a temporary folder is created automatically.
 4. Tick the outputs you want, then click **🗺 Load Selected Outputs** — only Phase 1 layers are loaded. Inspect the stream network before continuing.
 5. **Phase 2 tab**: Click **📍 Pick Outlets on Map** and click directly on the stream network in the QGIS canvas.
    - **Yes — Save & Finish**: saves the point and stops picking.
@@ -98,7 +114,7 @@ Leave the field blank to auto-detect from:
 6. Click **▶ Run Phase 2**. Subbasin polygons and flow paths are written to disk.
 7. Tick the outputs you want, then click **🗺 Load Selected Outputs** — only Phase 2 layers are loaded.
 
-> **Note:** Closing the plugin will prompt you to unload all loaded layers from the QGIS project. Re-running either phase automatically unloads layers from that phase before the new run starts.
+> **Note:** Closing the plugin will ask whether to delete the temporary files; if you agree, the loaded layers are removed from the project first. Re-running either phase automatically unloads layers from that phase before the new run starts.
 
 ---
 
@@ -126,7 +142,7 @@ No layers are loaded automatically after Phase 1. Tick the outputs you want and 
 | 9 | Unnest basins (multi-outlet support) |
 | 10 | Longest flow path per subbasin |
 | 11 | Subbasins masked to watershed |
-| 12 | Subbasin info shapefile (area, perimeter, slope) |
+| 12 | Subbasin info shapefile (area, longest flow path, slope) |
 | 13 | All-DEM subbasins shapefile |
 
 ### Outlet Point Picking
@@ -140,7 +156,7 @@ Outlet points can be added in two ways:
 
 - **Load button is tab-aware**: clicking **🗺 Load Selected Outputs** on the Phase 1 tab loads only Phase 1 outputs; on the Phase 2 tab it loads only Phase 2 outputs.
 - **Re-running a phase** automatically unloads layers from the previous run of that phase before starting.
-- **Closing the plugin** prompts whether to remove all loaded layers from the project.
+- **Closing the plugin** asks whether to delete the temporary files (loaded layers are removed first).
 - All output defaults are unchecked — you choose exactly what gets loaded.
 
 ---
@@ -158,11 +174,13 @@ All outputs share the CRS of the input DEM.
 | Streams (vector) | Polyline | Stream network |
 | Watershed | Polygon | Delineated watershed boundary |
 | Subbasins | Polygon | Individual subbasins masked to watershed |
-| Subbasin Info ★ | Polygon | Subbasins with area, perimeter, and slope attributes |
-| Longest Flow Path | Polyline | Longest hydraulic flow path per subbasin |
+| Subbasin Info ★ | Polygon | Subbasins with area, flow path and slope attributes |
+| Longest Flow Path | Polyline | Longest hydraulic flow path (`BASIN`, `UP_ELEV`, `DN_ELEV`, `LENGTH` in m, `AVG_SLOPE` in %) |
 | All-DEM Subbasins ★ | Polygon | Full DEM subbasin coverage |
 
-### Subbasin attributes
+### Subbasin and watershed attributes
+
+The watershed boundary uses the prefix `WS_AR_*` for area and the same `LFP_*` fields as below.
 
 | Field | Description |
 |-------|-------------|
@@ -173,6 +191,21 @@ All outputs share the CRS of the input DEM.
 | `LFP_SLP` | Average slope (%) |
 | `SLP_EA` | Equal-area slope % (Taylor-Schwartz) |
 
+A value of `-9999` means nothing could be derived (for example, a subbasin too small to hold a flow path).
+
+---
+
+## Coordinate reference systems
+
+Measurements never assume that map units are metres. They are derived from the data CRS:
+
+- **Area and length** are ellipsoidal, using the QGIS distance/area engine (the same one the Identify tool uses), so attribute values agree with Identify.
+- If that engine is unavailable, GDAL/OSR is used with the CRS linear unit (metre, foot, US survey foot, …). For geographic CRS a local equal-area / equidistant projection is used.
+- **Cell size** is converted to metres per axis, including the latitude effect for geographic CRS. It drives flow-path tracing, outlet search distances and the minimum-area-to-threshold conversion.
+- WhiteboxTools writes flow-path `LENGTH` and `AVG_SLOPE` in raw map units; the plugin rewrites them in metres and percent.
+
+> **Vertical units:** elevations are read in the DEM's own vertical unit and assumed to be metres. If the DEM stores elevations in feet, `LFP_UP`, `LFP_DN` and the slopes need converting.
+
 ---
 
 ## Requirements
@@ -181,8 +214,22 @@ All outputs share the CRS of the input DEM.
 |------------|---------|
 | QGIS | ≥ 3.16 |
 | Python | ≥ 3.9 |
-| WhiteboxTools | ≥ 2.3 |
+| WhiteboxTools | ≥ 2.3 (WBT engine) |
+| TauDEM + MS-MPI | Optional (TauDEM engine) |
+| GRASS GIS | Optional (GRASS engine) |
 | GDAL/OGR | Bundled with QGIS |
+
+---
+
+## Changelog
+
+**1.1.0**
+- QGIS 4.x (Qt6) support.
+- Area, longest-flow-path length, slope and cell size are measured through the data CRS (any linear unit, any geographic CRS). Previously a feet-based CRS gave lengths 3.28× and areas 10.76× too large.
+- Flow-path `LENGTH` and `AVG_SLOPE` rewritten in metres and percent.
+
+**1.0.0**
+- Initial public release: WBT, TauDEM and GRASS engines, automatic temporary folder, multi-outlet nested watersheds, per-subbasin longest flow path.
 
 ---
 
