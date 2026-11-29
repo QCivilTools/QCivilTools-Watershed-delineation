@@ -25,6 +25,137 @@ import platform
 import math
 
 
+# ═══════════════════════════════════════════════════════════════════════
+#  CRS-aware measurement  —  valid for ANY coordinate reference system
+# ═══════════════════════════════════════════════════════════════════════
+#  Raw map units are never assumed to be metres.  Raster cell sizes, polygon
+#  areas and line lengths are all converted through the CRS itself:
+#    • QGIS available  → QgsDistanceArea with the CRS ellipsoid (the same
+#                        engine behind the Identify tool, so values match).
+#    • otherwise       → GDAL/OSR: projected CRS use the CRS linear unit
+#                        (metre, foot, US survey foot ...); geographic CRS use
+#                        a local equal-area / equidistant projection.
+
+
+def _cell_size_m(gt, wkt, height=0):
+    """Return (cell_x_m, cell_y_m) in METRES for any raster CRS."""
+    dx, dy = abs(gt[1]), abs(gt[5])
+    try:
+        from osgeo import osr
+        srs = osr.SpatialReference()
+        if not wkt or srs.ImportFromWkt(wkt) != 0:
+            return dx, dy
+        if srs.IsGeographic():
+            a = srs.GetSemiMajor()
+            invf = srs.GetInvFlattening()
+            f = 1.0 / invf if invf else 0.0
+            e2 = f * (2.0 - f)
+            lat = gt[3] + gt[5] * (height / 2.0)
+            phi = math.radians(max(-89.9, min(89.9, lat)))
+            w = math.sqrt(1.0 - e2 * math.sin(phi) ** 2)
+            n_rad = a / w                      # prime-vertical radius
+            m_rad = a * (1.0 - e2) / w ** 3    # meridional radius
+            return (math.radians(dx) * n_rad * math.cos(phi),
+                    math.radians(dy) * m_rad)
+        unit = srs.GetLinearUnits()            # metres per CRS unit
+        if not unit or unit <= 0:
+            unit = 1.0
+        return dx * unit, dy * unit
+    except (ImportError, RuntimeError, ValueError, TypeError, AttributeError):
+        return dx, dy
+
+
+class _GeoMeasure:
+    """Area (m²) and length (m) of OGR geometries for any CRS."""
+
+    def __init__(self, wkt):
+        self.wkt = wkt or ""
+        self.geographic = False
+        self.unit = 1.0
+        self.srs = None
+        self.da = None
+        try:
+            from osgeo import osr
+            srs = osr.SpatialReference()
+            if self.wkt and srs.ImportFromWkt(self.wkt) == 0:
+                try:
+                    srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+                except AttributeError:
+                    pass  # GDAL 2.x has no axis mapping
+                self.srs = srs
+                self.geographic = bool(srs.IsGeographic())
+                if not self.geographic:
+                    u = srs.GetLinearUnits()
+                    self.unit = u if u and u > 0 else 1.0
+        except (ImportError, RuntimeError, ValueError, TypeError, AttributeError):
+            self.srs = None
+        # Preferred engine: QGIS ellipsoidal measurement (matches Identify)
+        try:
+            from qgis.core import (QgsCoordinateReferenceSystem, QgsDistanceArea,
+                                   QgsCoordinateTransformContext)
+            crs = QgsCoordinateReferenceSystem.fromWkt(self.wkt) if self.wkt else None
+            if crs is not None and crs.isValid() and crs.ellipsoidAcronym():
+                da = QgsDistanceArea()
+                da.setSourceCrs(crs, QgsCoordinateTransformContext())
+                da.setEllipsoid(crs.ellipsoidAcronym())
+                if da.willUseEllipsoid():
+                    self.da = da
+        except (ImportError, AttributeError, RuntimeError, TypeError):
+            self.da = None
+
+    # -- internals -------------------------------------------------------
+    def _local(self, geom, proj_name):
+        """Clone geom into a local equal-area (laea) / equidistant (aeqd) CRS."""
+        from osgeo import osr
+        c = geom.Centroid()
+        tgt = osr.SpatialReference()
+        tgt.ImportFromProj4(
+            "+proj=%s +lat_0=%.8f +lon_0=%.8f +x_0=0 +y_0=0 +ellps=WGS84 +units=m +no_defs"
+            % (proj_name, c.GetY(), c.GetX()))
+        try:
+            tgt.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        except AttributeError:
+            pass
+        g = geom.Clone()
+        g.Transform(osr.CoordinateTransformation(self.srs, tgt))
+        return g
+
+    # -- public ----------------------------------------------------------
+    def area_m2(self, geom):
+        if geom is None:
+            return 0.0
+        if self.da is not None:
+            try:
+                from qgis.core import QgsGeometry
+                return abs(float(self.da.measureArea(
+                    QgsGeometry.fromWkt(geom.ExportToWkt()))))
+            except (RuntimeError, AttributeError, TypeError, ValueError):
+                pass  # fall through to OSR
+        try:
+            if self.geographic and self.srs is not None:
+                return abs(self._local(geom, "laea").GetArea())
+        except (RuntimeError, ValueError, TypeError, AttributeError):
+            pass
+        return abs(geom.GetArea()) * self.unit ** 2
+
+    def length_m(self, geom):
+        if geom is None:
+            return 0.0
+        if self.da is not None:
+            try:
+                from qgis.core import QgsGeometry
+                return abs(float(self.da.measureLength(
+                    QgsGeometry.fromWkt(geom.ExportToWkt()))))
+            except (RuntimeError, AttributeError, TypeError, ValueError):
+                pass  # fall through to OSR
+        try:
+            if self.geographic and self.srs is not None:
+                return self._local(geom, "aeqd").Length()
+        except (RuntimeError, ValueError, TypeError, AttributeError):
+            pass
+        return geom.Length() * self.unit
+
+
 class WatershedProcessor:
 
     PHASE1_STEPS = 5
@@ -569,6 +700,51 @@ class WatershedProcessor:
     #  Watershed boundary enrichment  —  area + whole-WS LFP attrs
     # ═══════════════════════════════════════════════════════════════
 
+    def _normalise_lfp_shapefile(self, lfp_shp, gm):
+        """
+        WhiteboxTools writes LENGTH (and AVG_SLOPE) in raw map units — feet for a
+        feet-based CRS, degrees for a geographic CRS.  Rewrite them in place so the
+        attribute table agrees with what QGIS Identify reports (metres).
+        """
+        try:
+            from osgeo import ogr
+            ds = ogr.Open(lfp_shp, 1)
+            if ds is None:
+                return False
+            lyr = ds.GetLayer(0)
+            defn = lyr.GetLayerDefn()
+            names = [defn.GetFieldDefn(i).GetNameRef().upper()
+                     for i in range(defn.GetFieldCount())]
+            if "LENGTH" not in names:
+                ds = None
+                return False
+            i_len = names.index("LENGTH")
+            i_slp = names.index("AVG_SLOPE") if "AVG_SLOPE" in names else -1
+            i_up = names.index("UP_ELEV") if "UP_ELEV" in names else -1
+            i_dn = names.index("DN_ELEV") if "DN_ELEV" in names else -1
+            lyr.ResetReading()
+            for feat in lyr:
+                geom = feat.GetGeometryRef()
+                if geom is None:
+                    continue
+                length_m = gm.length_m(geom)
+                if length_m <= 0:
+                    continue
+                feat.SetField(i_len, length_m)
+                if i_slp >= 0 and i_up >= 0 and i_dn >= 0:
+                    try:
+                        dz = float(feat.GetField(i_up)) - float(feat.GetField(i_dn))
+                        feat.SetField(i_slp, dz / length_m * 100.0)
+                    except (TypeError, ValueError):
+                        pass  # elevation fields not numeric - leave slope as is
+                lyr.SetFeature(feat)
+            ds.FlushCache()
+            ds = None
+            return True
+        except (RuntimeError, AttributeError, OSError, TypeError, ValueError) as exc:
+            self._log(f"  LFP length normalisation skipped: {exc}", "WARNING")
+            return False
+
     def _enrich_watershed_boundary(self, ws_shp, lfp_shp, filled_dem, output_dir):
         """
         Rewrite WBT_Watershed_Boundary.shp adding:
@@ -595,6 +771,9 @@ class WatershedProcessor:
         ws_lyr = ws_ds.GetLayer(0)
         ws_defn = ws_lyr.GetLayerDefn()
         srs = ws_lyr.GetSpatialRef()
+        gm = _GeoMeasure(srs.ExportToWkt() if srs is not None else "")
+        if lfp_shp and os.path.exists(lfp_shp):
+            self._normalise_lfp_shapefile(lfp_shp, gm)
 
         # ── Read LFP attributes (whole watershed LFP) ─────────────────────────
         lfp_data = {}   # {basin_id: dict} — basin_id from BASIN field
@@ -638,15 +817,18 @@ class WatershedProcessor:
                     if elevs and len(elevs) >= 5:
                         up_elv = max(elevs)
                         dn_elv = min(elevs)
-                        lfp_len = raw_len if raw_len > 0 else (geom.Length() if geom else -9999.0)
+                        # Length always measured from the geometry via the CRS (metres)
+                        lfp_len = gm.length_m(geom) if geom else raw_len
                         avg_slp = ((up_elv - dn_elv) / lfp_len * 100.0) if lfp_len > 0 else -9999.0
                         ea_slp = self._equal_area_slope(elevs, lfp_len)
                     else:
                         up_elv = raw_up
                         dn_elv = raw_dn
-                        lfp_len = raw_len
-                        avg_slp = raw_slp
-                        ea_slp = raw_slp
+                        lfp_len = gm.length_m(geom) if geom else raw_len
+                        avg_slp = ((up_elv - dn_elv) / lfp_len * 100.0
+                                   if lfp_len > 0 and up_elv > -9000 and dn_elv > -9000
+                                   else -9999.0)
+                        ea_slp = -9999.0
                     # Use bid=-1 as "whole watershed" if single outlet
                     lfp_data[bid] = dict(
                         LEN=lfp_len, UP=up_elv, DN=dn_elv,
@@ -698,7 +880,7 @@ class WatershedProcessor:
         ws_lyr.ResetReading()
         for ws_feat in ws_lyr:
             geom = ws_feat.GetGeometryRef()
-            area_m2 = geom.GetArea() if geom else 0.0
+            area_m2 = gm.area_m2(geom)   # ellipsoidal m², any CRS
             area_ha = area_m2 / 10000.0
 
             # Find matching LFP entry
@@ -871,6 +1053,7 @@ class WatershedProcessor:
 
         srs = osr.SpatialReference()
         srs.ImportFromWkt(proj_wkt)
+        gm = _GeoMeasure(proj_wkt)   # CRS-aware area / length (metres)
 
         # Set SHAPE_RESTORE_SHX so GDAL recreates missing .shx if needed
         gdal.SetConfigOption("SHAPE_RESTORE_SHX", "YES")
@@ -915,6 +1098,7 @@ class WatershedProcessor:
         lfp_features = []   # list of (geom, attr_dict)
         lfp_lookup = {}     # bid -> attr_dict (for WBT ID-match fallback)
         if lfp_shp_path and os.path.exists(lfp_shp_path):
+            self._normalise_lfp_shapefile(lfp_shp_path, gm)   # LENGTH -> metres
             self._log(f"  [{label}] Loading LFP for spatial matching…", "INFO")
             lfp_ds = ogr.Open(lfp_shp_path)
             if lfp_ds:
@@ -951,7 +1135,8 @@ class WatershedProcessor:
                     if geom is None:
                         continue
                     geom = geom.Clone()
-                    raw_len = _fval(lf, ["LENGTH", "length"])
+                    geom_len_m = gm.length_m(geom)   # metres, from geometry
+                    raw_len = geom_len_m if geom_len_m > 0 else _fval(lf, ["LENGTH", "length"])
                     raw_up  = _fval(lf, ["UP_ELEV", "up_elev"])
                     raw_dn  = _fval(lf, ["DN_ELEV", "dn_elev"])
                     raw_slp = _fval(lf, ["AVG_SLOPE", "avg_slope"])
@@ -959,7 +1144,7 @@ class WatershedProcessor:
                     if elevs and len(elevs) >= 5:
                         up_elv  = max(elevs)
                         dn_elv  = min(elevs)
-                        lfp_len = raw_len if raw_len > 0 else geom.Length()
+                        lfp_len = raw_len
                         avg_slp = ((up_elv - dn_elv) / lfp_len * 100.0
                                    if lfp_len > 0 else -9999.0)
                         ea_slp  = self._equal_area_slope(elevs, lfp_len)
@@ -1071,7 +1256,7 @@ class WatershedProcessor:
             if merged_geom is None:
                 continue
 
-            area_m2 = merged_geom.GetArea()
+            area_m2 = gm.area_m2(merged_geom)   # ellipsoidal m², any CRS
             area_ha = area_m2 / 10000.0
             lfp = _get_lfp_for_geom(merged_geom, bid)
 
@@ -1413,7 +1598,7 @@ class WatershedProcessor:
 
             return True, "Phase 1 complete (TauDEM).", streams_shp
 
-        except Exception:
+        except Exception:  # nosec BLE001 — top-level phase handler; logged in full
             import traceback
             self._log(traceback.format_exc(), "ERROR")
             return False, "Phase 1 TauDEM error — see Log tab.", None
@@ -1723,7 +1908,7 @@ class WatershedProcessor:
             }
             return True, "Phase 2 TauDEM complete.", ctx
 
-        except Exception:
+        except Exception:  # nosec BLE001 — top-level phase handler; logged in full
             import traceback
             self._log(traceback.format_exc(), "ERROR")
             return False, "Phase 2 TauDEM error — see Log tab.", None
@@ -1894,7 +2079,7 @@ class WatershedProcessor:
 
             return True, "Phase 1 complete (GRASS+GDAL).", streams_shp
 
-        except Exception:
+        except Exception:  # nosec BLE001 — top-level phase handler; logged in full
             import traceback
             self._log(traceback.format_exc(), "ERROR")
             return False, "Phase 1 error — see Log tab.", None
@@ -2254,7 +2439,7 @@ class WatershedProcessor:
             }
             return True, "Phase 2 complete (GRASS — watershed + LFP + subbasins).", ctx
 
-        except Exception:
+        except Exception:  # nosec BLE001 — top-level phase handler; logged in full
             import traceback
             self._log(traceback.format_exc(), "ERROR")
             return False, "Phase 2 error — see Log tab.", None
@@ -2277,7 +2462,7 @@ class WatershedProcessor:
                 return bool((np.abs(arr.astype(np.float64) - nd) > 1.0).any())
             import numpy as np
             return bool((arr != 0).any())
-        except Exception:
+        except (RuntimeError, ValueError, AttributeError, TypeError):
             return False
 
     def _run_saga_tool(self, algorithm, parameters):
@@ -2298,7 +2483,7 @@ class WatershedProcessor:
                         WatershedProcessor._saga_prefix = "saga:"
                     else:
                         WatershedProcessor._saga_prefix = "saga:"
-                except Exception:
+                except (AttributeError, ImportError, RuntimeError):
                     WatershedProcessor._saga_prefix = "saga:"
             prefix = WatershedProcessor._saga_prefix
 
@@ -2428,8 +2613,7 @@ class WatershedProcessor:
                 (1,   1, 128, True),   # SE
             ]
 
-            cell_x = abs(gt[1])
-            cell_y = abs(gt[5])
+            cell_x, cell_y = _cell_size_m(gt, proj, rows)  # metres, any CRS
             diag_dist = (cell_x**2 + cell_y**2) ** 0.5
 
             d8 = np.zeros((rows, cols), dtype=np.int32)
@@ -2991,8 +3175,7 @@ class WatershedProcessor:
             srs_wkt = stream_ds.GetProjection()
             stream_ds = None
 
-            cell_x = abs(gt[1])
-            cell_y = abs(gt[5])
+            cell_x, cell_y = _cell_size_m(gt, srs_wkt, stream_arr.shape[0])  # metres, any CRS
             radius_cells_x = int(max_dist_m / cell_x) + 2
             radius_cells_y = int(max_dist_m / cell_y) + 2
 
@@ -3300,8 +3483,7 @@ class WatershedProcessor:
                 return False
             gt   = acc_ds.GetGeoTransform()
             proj = acc_ds.GetProjection()
-            cell_x = abs(gt[1])
-            cell_y = abs(gt[5])
+            cell_x, cell_y = _cell_size_m(gt, proj, acc_ds.RasterYSize)  # metres, any CRS
             acc = acc_ds.GetRasterBand(1).ReadAsArray().astype(np.float64)
             acc_nd = acc_ds.GetRasterBand(1).GetNoDataValue()
             rows, cols = acc.shape
@@ -3433,8 +3615,7 @@ class WatershedProcessor:
                 return False
             gt     = acc_ds.GetGeoTransform()
             proj   = acc_ds.GetProjection()
-            cell_x = abs(gt[1])
-            cell_y = abs(gt[5])
+            cell_x, cell_y = _cell_size_m(gt, proj, acc_ds.RasterYSize)  # metres, any CRS
             acc_raw = acc_ds.GetRasterBand(1).ReadAsArray()
             acc_nd  = acc_ds.GetRasterBand(1).GetNoDataValue()
             rows, cols = acc_raw.shape
@@ -3645,8 +3826,7 @@ class WatershedProcessor:
                 return False
             gt     = acc_ds.GetGeoTransform()
             proj   = acc_ds.GetProjection()
-            cell_x = abs(gt[1])
-            cell_y = abs(gt[5])
+            cell_x, cell_y = _cell_size_m(gt, proj, acc_ds.RasterYSize)  # metres, any CRS
             acc_raw = acc_ds.GetRasterBand(1).ReadAsArray()
             acc_nd  = acc_ds.GetRasterBand(1).GetNoDataValue()
             rows, cols = acc_raw.shape
@@ -3863,8 +4043,7 @@ class WatershedProcessor:
                 return False
             gt   = acc_ds.GetGeoTransform()
             proj = acc_ds.GetProjection()
-            cell_x = abs(gt[1])
-            cell_y = abs(gt[5])
+            cell_x, cell_y = _cell_size_m(gt, proj, acc_ds.RasterYSize)  # metres, any CRS
             acc_arr = acc_ds.GetRasterBand(1).ReadAsArray().astype(np.float64)
             acc_nd  = acc_ds.GetRasterBand(1).GetNoDataValue()
             rows, cols = acc_arr.shape
@@ -4064,8 +4243,7 @@ class WatershedProcessor:
 
             gt = d8_ds.GetGeoTransform()
             proj = d8_ds.GetProjection()
-            cell_x = abs(gt[1])
-            cell_y = abs(gt[5])
+            cell_x, cell_y = _cell_size_m(gt, proj, d8_ds.RasterYSize)  # metres, any CRS
             d8_raw = d8_ds.GetRasterBand(1).ReadAsArray()
             d8_nd = d8_ds.GetRasterBand(1).GetNoDataValue()
             rows, cols = d8_raw.shape
@@ -4310,7 +4488,7 @@ class WatershedProcessor:
                     coords.append((geom.GetX(), geom.GetY()))
             ds = None
             return coords
-        except Exception:
+        except (RuntimeError, AttributeError, TypeError):
             return []
 
 
@@ -4683,23 +4861,17 @@ class WatershedProcessor:
         return params.get("channel_threshold", 10000)
 
     def _get_cell_size_m(self, raster_path):
+        """Mean cell size in metres for any CRS (feet, degrees, ...)."""
         try:
             from osgeo import gdal
             ds = gdal.Open(raster_path)
             if ds is None:
                 return None
-            gt = ds.GetGeoTransform()
-            cs = abs(gt[1])
-            # Check if degrees (geographic CRS)
-            srs_wkt = ds.GetProjection()
-            from osgeo import osr
-            srs = osr.SpatialReference()
-            srs.ImportFromWkt(srs_wkt)
-            if srs.IsGeographic():
-                cs = cs * 111320.0
+            cx, cy = _cell_size_m(ds.GetGeoTransform(), ds.GetProjection(),
+                                  ds.RasterYSize)
             ds = None
-            return cs
-        except Exception:
+            return (cx * cy) ** 0.5
+        except (RuntimeError, AttributeError, OSError):
             return None
 
     def _equal_area_slope(self, elevations, length_m):

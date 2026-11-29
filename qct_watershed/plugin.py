@@ -5,7 +5,10 @@ Registers under  QCivilTools > Watershed Delineation  in the QGIS menu bar.
 Author: Dat Vu  |  https://github.com/datmast-cmd
 """
 import os
-from qgis.PyQt.QtWidgets import QAction
+try:
+    from qgis.PyQt.QtGui import QAction
+except ImportError:  # Qt5 / QGIS 3
+    from qgis.PyQt.QtWidgets import QAction
 from qgis.PyQt.QtGui import QIcon
 from qgis.core import QgsApplication
 from .qct_menu_helper import get_or_create_qct_menu, remove_action_from_qct_menu

@@ -20,7 +20,14 @@ from qgis.core import (
     QgsVectorFileWriter, QgsCoordinateTransformContext,
 )
 from qgis.gui import QgsMapLayerComboBox, QgsMapToolEmitPoint
-from qgis.PyQt.QtCore import QVariant
+from qgis.core import Qgis
+
+if Qgis.QGIS_VERSION_INT >= 40000:
+    from qgis.PyQt.QtCore import QMetaType
+    _FIELD_INT = QMetaType.Type.Int
+else:
+    from qgis.PyQt.QtCore import QVariant
+    _FIELD_INT = QVariant.Int
 
 try:
     from .qct_style import DIALOG_STYLE, make_header, PRIMARY
@@ -930,7 +937,7 @@ class WatershedDelineationDialog(QDialog):
 
         # ── Phase 2 action bar (inside tab) ───────────────────────────────
         from qgis.PyQt.QtWidgets import QFrame as _QF2
-        sep2 = _QF2(); sep2.setFrameShape(_QF2.HLine)
+        sep2 = _QF2(); sep2.setFrameShape(_QF2.Shape.HLine)
         lay.addWidget(sep2)
         p2_bar_lay = QHBoxLayout()
         self.p2_btn = QPushButton("▶  Run Catchment Delineation")
@@ -1039,8 +1046,7 @@ class WatershedDelineationDialog(QDialog):
             self._outlet_points.append(point)
             n = len(self._outlet_points)
             self.outlet_point_label.setText(
-                f"📍 {n} point{
-                    's' if n != 1 else ''} saved — click map to add more")
+                f"📍 {n} point{'s' if n != 1 else ''} saved — click map to add more")
             self.outlet_point_label.setStyleSheet(
                 "color:#1e8449;font-size:9px;font-weight:bold;")
             self._update_outlet_scratch_layer()
@@ -1085,7 +1091,7 @@ class WatershedDelineationDialog(QDialog):
             "Outlet Points (picked)",
             "memory")
         pr = lyr.dataProvider()
-        pr.addAttributes([QgsField("id", QVariant.Int)])
+        pr.addAttributes([QgsField("id", _FIELD_INT)])
         lyr.updateFields()
         feats = []
         for i, pt in enumerate(self._outlet_points, 1):
@@ -1123,8 +1129,7 @@ class WatershedDelineationDialog(QDialog):
             self.outlet_point_label.setStyleSheet("color:#666;font-size:9px;")
         else:
             self.outlet_point_label.setText(
-                f"✅ {n} outlet point{
-                    's' if n != 1 else ''} ready for Phase 2.")
+                f"✅ {n} outlet point{'s' if n != 1 else ''} ready for Phase 2.")
             self.outlet_point_label.setStyleSheet(
                 "color:#1e8449;font-size:9px;font-weight:bold;")
         self.showNormal()
@@ -1170,7 +1175,7 @@ class WatershedDelineationDialog(QDialog):
         lyr = QgsVectorLayer(
             f"Point?crs={dem_crs.authid()}", "outlet_picked", "memory")
         pr = lyr.dataProvider()
-        pr.addAttributes([QgsField("id", QVariant.Int)])
+        pr.addAttributes([QgsField("id", _FIELD_INT)])
         lyr.updateFields()
         feats = []
         for i, pt in enumerate(self._outlet_points, 1):
@@ -1884,9 +1889,9 @@ class WatershedDelineationDialog(QDialog):
                 f"Session used a temporary output folder:\n"
                 f"  {self._temp_dir}\n\n"
                 "Delete all temporary files now?",
-                _QMB.Yes | _QMB.No,
-                _QMB.No)
-            if ans == _QMB.Yes:
+                _QMB.StandardButton.Yes | _QMB.StandardButton.No,
+                _QMB.StandardButton.No)
+            if ans == _QMB.StandardButton.Yes:
                 try:
                     import shutil as _sh
                     _sh.rmtree(self._temp_dir, ignore_errors=True)
