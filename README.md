@@ -187,9 +187,9 @@ The watershed boundary uses the prefix `WS_AR_*` for area and the same `LFP_*` f
 | `SB_ID` | Subbasin ID |
 | `AREA_M2` / `AREA_HA` | Area in m² and hectares |
 | `LFP_LEN` | Longest flow path length (m) |
-| `LFP_UP` / `LFP_DN` | Upstream / downstream elevation |
+| `LFP_UP` / `LFP_DN` | Elevation at the upstream end / at the outlet end of the flow path |
 | `LFP_SLP` | Average slope (%) |
-| `SLP_EA` | Equal-area slope % (Taylor-Schwartz) |
+| `SLP_EA` | Equal-area slope %: the straight line through the outlet with the same area under it as the long-section, S = 2A / L² |
 
 A value of `-9999` means nothing could be derived (for example, a subbasin too small to hold a flow path).
 
@@ -222,6 +222,18 @@ Measurements never assume that map units are metres. They are derived from the d
 ---
 
 ## Changelog
+
+**1.2.0**
+- **Window:** opens maximised with a two-column layout, so every control is visible at once (down to 1280×720) with no scroll bars. Larger buttons, and a show/hide toggle for the help panel.
+- **Help:** the Phase 1 help explains how to install WhiteboxTools, TauDEM (with MS-MPI) and GRASS GIS, and jumps to the right section when you pick an engine.
+- **Speed:** Phase 2 is much faster on large DEMs. Stream-based subbasins are vectorised (seconds instead of minutes) and the per-subbasin longest flow path works on each basin's own extent (about 30× faster).
+- **Progress:** the Phase 2 progress bar now updates live, including the final subbasin steps.
+- **GRASS – streams:** the Phase 1 stream vector is validated against the stream raster. If `r.stream.extract` returns nothing or only part of the network, the plugin traces the streams itself (GRASS drainage directions, then flow accumulation). The correct line layer is taken from the GRASS GeoPackage.
+- **GRASS – longest flow path:** computed from D8 flow distance (the farthest cell from the outlet, traced down to it) for each watershed and every subbasin. Previously it could start from a tributary near the outlet and follow the main stem, giving paths that were too short.
+- **GRASS – fixes:** crashes for streams and subbasins reaching the DEM edge are fixed.
+- **All engines – flow-path attributes:** `LFP_UP`, `LFP_DN`, `LFP_SLP` and `SLP_EA` come from the full DEM long-section along the path. `SLP_EA` is now a true equal-area slope, S = 2A / L² (previously a percentile-based approximation). `LFP_UP`/`LFP_DN` are the path end elevations.
+- **All engines – small basins:** subbasins so small that every cell drains straight out now get a one-cell flow path instead of `-9999`.
+- **Multiple outlets:** each watershed gets its own longest flow path in the watershed boundary table.
 
 **1.1.0**
 - QGIS 4.x (Qt6) support.
