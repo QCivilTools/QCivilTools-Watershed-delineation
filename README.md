@@ -105,14 +105,14 @@ Search for **QCT Watershed Delineation** in **Plugins → Manage and Install Plu
 
 1. Load a DEM raster into your QGIS project (any CRS, e.g. NZTM2000 EPSG:2193). The DEM can also be picked from a file, including a `.zip` (extracted automatically).
 2. Open **QCivilTools → Watershed Delineation**.
-3. **Phase 1 tab**: Select your DEM and engine, configure the stream threshold, and click **▶ Run Phase 1**. The output directory is optional: if left blank, a temporary folder is created automatically.
-4. Tick the outputs you want, then click **🗺 Load Selected Outputs** — only Phase 1 layers are loaded. Inspect the stream network before continuing.
+3. **Phase 1 tab**: Select your DEM and engine, configure the stream threshold, choose whether to *Create All-DEM subbasins* (on by default), and click **▶ Run Phase 1**. The output directory is optional: if left blank, a temporary folder is created automatically.
+4. Tick the outputs you want, then click **🗺 Load Phase 1 Layers**. Inspect the stream network (and the All-DEM subbasins) before continuing.
 5. **Phase 2 tab**: Click **📍 Pick Outlets on Map** and click directly on the stream network in the QGIS canvas.
    - **Yes — Save & Finish**: saves the point and stops picking.
    - **Add — Save & Continue**: saves the point and lets you pick another.
    - **No — Discard & Continue**: discards the click and lets you try again.
 6. Click **▶ Run Phase 2**. Subbasin polygons and flow paths are written to disk.
-7. Tick the outputs you want, then click **🗺 Load Selected Outputs** — only Phase 2 layers are loaded.
+7. Tick the outputs you want, then click **🗺 Load Phase 2 Layers**.
 
 > **Note:** Closing the plugin will ask whether to delete the temporary files; if you agree, the loaded layers are removed from the project first. Re-running either phase automatically unloads layers from that phase before the new run starts.
 
@@ -120,7 +120,7 @@ Search for **QCT Watershed Delineation** in **Plugins → Manage and Install Plu
 
 ## Features
 
-### Phase 1 — DEM Preprocessing & Stream Network
+### Phase 1 — DEM Preprocessing, Stream Network & All-DEM Subbasins
 
 | Step | Operation |
 |------|-----------|
@@ -129,8 +129,9 @@ Search for **QCT Watershed Delineation** in **Plugins → Manage and Install Plu
 | 3 | Flow accumulation |
 | 4 | Extract stream network (threshold-based) |
 | 5 | Vectorise stream network to polylines |
+| 6 | All-DEM subbasins shapefile — area, longest flow path and slopes for every subbasin (option, on by default) |
 
-No layers are loaded automatically after Phase 1. Tick the outputs you want and click **🗺 Load Selected Outputs**.
+No layers are loaded automatically after Phase 1. Tick the outputs you want and click **🗺 Load Phase 1 Layers**.
 
 ### Phase 2 — Watershed & Subbasin Analysis
 
@@ -141,9 +142,10 @@ No layers are loaded automatically after Phase 1. Tick the outputs you want and 
 | 8 | Vectorise watershed boundary |
 | 9 | Unnest basins (multi-outlet support) |
 | 10 | Longest flow path per subbasin |
-| 11 | Subbasins masked to watershed |
+| 11 | Subbasins masked to watershed (reuses the Phase 1 subbasins when available) |
 | 12 | Subbasin info shapefile (area, longest flow path, slope) |
-| 13 | All-DEM subbasins shapefile |
+
+Phase 2 always needs at least one outlet. Subbasins for the whole DEM without an outlet come from Phase 1.
 
 ### Outlet Point Picking
 
@@ -154,7 +156,8 @@ Outlet points can be added in two ways:
 
 ### Layer Management
 
-- **Load button is tab-aware**: clicking **🗺 Load Selected Outputs** on the Phase 1 tab loads only Phase 1 outputs; on the Phase 2 tab it loads only Phase 2 outputs.
+- **One load button per phase**: **🗺 Load Phase 1 Layers** and **🗺 Load Phase 2 Layers** each load only that phase's ticked outputs.
+- **No duplicate layers**: if a file is already shown in the map — loaded by the plugin or by you — it is refreshed instead of being added again.
 - **Re-running a phase** automatically unloads layers from the previous run of that phase before starting.
 - **Closing the plugin** asks whether to delete the temporary files (loaded layers are removed first).
 - All output defaults are unchecked — you choose exactly what gets loaded.
@@ -176,7 +179,7 @@ All outputs share the CRS of the input DEM.
 | Subbasins | Polygon | Individual subbasins masked to watershed |
 | Subbasin Info ★ | Polygon | Subbasins with area, flow path and slope attributes |
 | Longest Flow Path | Polyline | Longest hydraulic flow path (`BASIN`, `UP_ELEV`, `DN_ELEV`, `LENGTH` in m, `AVG_SLOPE` in %) |
-| All-DEM Subbasins ★ | Polygon | Full DEM subbasin coverage |
+| All-DEM Subbasins ★ | Polygon | Every subbasin across the full DEM with area, flow path and slope attributes (Phase 1 option) |
 
 ### Subbasin and watershed attributes
 
@@ -223,12 +226,30 @@ Measurements never assume that map units are metres. They are derived from the d
 
 ## Changelog
 
+**1.3.0**
+- Approved release of test build 1.2.3 — includes all changes in 1.2.1 to 1.2.3 below.
+
+**1.2.3** (test build)
+- **GRASS – no more freeze/crash on dense networks:** with a small stream threshold (e.g. 100 cells) GRASS printed hundreds of thousands of messages, each sent to the Log tab, which froze and then crashed QGIS. GRASS messages are now limited to the first few dozen (repeats collapsed, progress counters dropped, with a count of the rest), and **Cancel** now stops a running GRASS tool.
+- **GRASS – one GRASS run in Phase 1:** `r.stream.extract` is no longer used; the stream vector is traced from the GRASS stream raster along the drainage directions (100% of stream cells), so GRASS only runs `r.watershed`.
+- The Log window keeps the last 3,000 lines.
+
+**1.2.2** (test build)
+- **All-DEM subbasins in Phase 1:** a new Phase 1 option, *Create All-DEM subbasins* (on by default), builds `WBT_AllDEM_Subbasins.shp` for the whole DEM straight after the streams, so you can see subbasins before choosing outlets. Phase 2 reuses these subbasins instead of rebuilding them. Untick it for a faster streams-only run.
+- **Phase 2:** the *No outlet* mode is removed — Phase 2 is always outlet-based.
+- **Loading layers:** buttons are now *Load Phase 1 Layers* and *Load Phase 2 Layers*. A file already shown in the map (loaded by the plugin or by you) is refreshed instead of being added again.
+
+**1.2.1** (test build)
+- **TauDEM – longest flow path:** now computed from D8 flow distance, the same method as WBT and GRASS — the farthest cell from the outlet, traced down to it — for each watershed (nested outlets included) and every subbasin. Previously it searched for a stream cell near the outlet and followed the highest-accumulation neighbour, which gave paths that were too short.
+- **TauDEM – IDs:** watershed and subbasin numbers that start at 0 (TauDEM `gagewatershed` / `streamnet`) are renumbered from 1 so no basin is lost.
+- The dialog and help now read the version from `metadata.txt`.
+
 **1.2.0**
 - **Window:** opens maximised with a two-column layout, so every control is visible at once (down to 1280×720) with no scroll bars. Larger buttons, and a show/hide toggle for the help panel.
 - **Help:** the Phase 1 help explains how to install WhiteboxTools, TauDEM (with MS-MPI) and GRASS GIS, and jumps to the right section when you pick an engine.
 - **Speed:** Phase 2 is much faster on large DEMs. Stream-based subbasins are vectorised (seconds instead of minutes) and the per-subbasin longest flow path works on each basin's own extent (about 30× faster).
 - **Progress:** the Phase 2 progress bar now updates live, including the final subbasin steps.
-- **GRASS – streams:** the Phase 1 stream vector is validated against the stream raster. If `r.stream.extract` returns nothing or only part of the network, the plugin traces the streams itself (GRASS drainage directions, then flow accumulation). The correct line layer is taken from the GRASS GeoPackage.
+- **GRASS – streams:** the Phase 1 stream vector is validated against the stream raster. If `r.stream.extract` returns nothing or only part of the network, the plugin traces the streams itself (GRASS drainage directions, then flow accumulation). The correct line layer is taken from the GRASS GeoPackage. *(From 1.2.3 the trace is always used.)*
 - **GRASS – longest flow path:** computed from D8 flow distance (the farthest cell from the outlet, traced down to it) for each watershed and every subbasin. Previously it could start from a tributary near the outlet and follow the main stem, giving paths that were too short.
 - **GRASS – fixes:** crashes for streams and subbasins reaching the DEM edge are fixed.
 - **All engines – flow-path attributes:** `LFP_UP`, `LFP_DN`, `LFP_SLP` and `SLP_EA` come from the full DEM long-section along the path. `SLP_EA` is now a true equal-area slope, S = 2A / L² (previously a percentile-based approximation). `LFP_UP`/`LFP_DN` are the path end elevations.

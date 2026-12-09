@@ -41,6 +41,4 @@ class QCTWatershedPlugin:
         from .dialog import WatershedDelineationDialog
         if self.dialog is None:
             self.dialog = WatershedDelineationDialog(self.iface)
-        self.dialog.show()
-        self.dialog.raise_()
-        self.dialog.activateWindow()
+        self.dialog.show_fitted()

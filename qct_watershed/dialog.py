@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-QCT Watershed Delineation Dialog — Two-phase UI  v1.0.0
+QCT Watershed Delineation Dialog — Two-phase UI (version: see metadata.txt)
 Author : Dat Vu | https://github.com/datmast-cmd
 """
 import os
@@ -8,7 +8,7 @@ from qgis.PyQt.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout,
     QGroupBox, QPushButton, QLabel, QLineEdit, QFileDialog,
     QProgressBar, QTextEdit, QTabWidget, QWidget, QDoubleSpinBox,
-    QCheckBox, QMessageBox, QTextBrowser, QScrollArea, QSplitter,
+    QCheckBox, QMessageBox, QTextBrowser, QSplitter,
     QRadioButton,
 )
 from qgis.PyQt.QtCore import Qt, QThread, pyqtSignal, QTimer
@@ -39,6 +39,18 @@ except ImportError:
 from .processor import WatershedProcessor
 
 
+def _plugin_version():
+    """Version string read from metadata.txt (the single source of truth)."""
+    try:
+        import configparser
+        cp = configparser.ConfigParser()
+        cp.read(os.path.join(os.path.dirname(__file__), "metadata.txt"),
+                encoding="utf-8")
+        return cp.get("general", "version", fallback="?")
+    except (OSError, configparser.Error):
+        return "?"
+
+
 # ────────────────────────────────────────────────── worker thread ──
 class WorkerThread(QThread):
     log_signal = pyqtSignal(str, str)
@@ -60,7 +72,7 @@ class WorkerThread(QThread):
                 ok, msg = result
                 extra = None
             self.finished_signal.emit(ok, msg, extra)
-        except Exception as _exc:  # noqa: BLE001 - worker must catch all
+        except Exception:  # noqa: BLE001  # nosec - worker must catch all
             import traceback
             self.finished_signal.emit(False, traceback.format_exc(), None)
 
@@ -75,6 +87,7 @@ class WatershedDelineationDialog(QDialog):
         ("WBT_D8_FlowAccumu.tif", "D8 Flow Accumulation", "raster", False),
         ("WBT_ExtractStreams.tif", "Stream Network (raster)", "raster", False),
         ("WBT_ExtractStreams_vector.shp", "Stream Network (vector)", "vector", False),
+        ("WBT_AllDEM_Subbasins.shp", "★ All-DEM Subbasins", "vector", False),
     ]
     PHASE2_OUTPUTS = [
         ("outlet_snapped.shp", "Outlet Snapped", "vector", False),
@@ -84,7 +97,6 @@ class WatershedDelineationDialog(QDialog):
         ("WBT_LongestFlowPath.shp", "Longest Flow Path", "vector", False),
         ("WBT_Subbasins.tif", "Subbasins (raster)", "raster", False),
         ("WBT_Subbasins_Info.shp", "★ Subbasins Info", "vector", False),
-        ("WBT_AllDEM_Subbasins.shp", "★ All-DEM Subbasins", "vector", False),
     ]
 
     def __init__(self, iface, parent=None):
@@ -109,9 +121,49 @@ class WatershedDelineationDialog(QDialog):
 
         self.setWindowTitle(
             "QCivilTools – Watershed Delineation")
-        self.setMinimumWidth(820)
-        self.setMinimumHeight(900)
+        # Fills the whole screen (maximised) so every control is visible at
+        # once – no scroll bars.  Minimise + close stay available; minimise is
+        # needed while picking outlet points on the map canvas.
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint)
+        self.setStyleSheet(self._CONTROL_STYLE)
         self._build_ui()
+
+    # Larger, easier-to-hit controls (native look is kept for everything else)
+    _CONTROL_STYLE = """
+        QPushButton {
+            min-height: 24px; padding: 3px 12px; font-size: 11px;
+            border: 1px solid #a9b2b8; border-radius: 3px; background: #f2f4f5;
+        }
+        QPushButton:hover:enabled { background: #dcebf7; border-color: #2c5f8a; }
+        QPushButton:pressed:enabled { background: #c5dcf0; }
+        QPushButton:disabled { color: #9aa3a8; background: #eceeef; border-color: #d5d8dc; }
+        QCheckBox, QRadioButton { min-height: 22px; font-size: 11px; spacing: 6px; }
+        QLineEdit, QDoubleSpinBox, QComboBox { min-height: 22px; font-size: 11px; }
+        QGroupBox { font-size: 11px; }
+        QTabBar::tab { min-height: 22px; padding: 5px 14px; font-size: 11px; }
+    """
+
+    def show_fitted(self):
+        """Show the dialog maximised so it fills the screen it opens on."""
+        self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _restore_window(self):
+        """Bring the dialog back (maximised) after it was minimised."""
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized)
+            | Qt.WindowState.WindowMaximized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     # ══════════════════════════════════════════════════════════ build UI ══
     def _build_ui(self):
@@ -149,8 +201,12 @@ class WatershedDelineationDialog(QDialog):
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.on_cancel)
         self.status_label = QLabel("Ready.")
+        self.help_toggle = QCheckBox("📖 Help panel")
+        self.help_toggle.setChecked(True)
+        self.help_toggle.setToolTip("Show / hide the guide on the right")
         bot.addWidget(self.cancel_btn)
         bot.addWidget(self.status_label, 1)
+        bot.addWidget(self.help_toggle)
         ll.addLayout(bot)
 
         # Note: p1_btn, p1_progress, p1_load_btn etc. are created inside
@@ -161,8 +217,12 @@ class WatershedDelineationDialog(QDialog):
         self.load_btn = self.p1_load_btn
 
         splitter.addWidget(left)
-        splitter.addWidget(self._build_help_panel())
-        splitter.setSizes([580, 280])
+        self.help_panel = self._build_help_panel()
+        splitter.addWidget(self.help_panel)
+        self.help_toggle.toggled.connect(self.help_panel.setVisible)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([1060, 330])
         ml.addWidget(splitter)
         # Initialise help for tab 0
         self._on_tab_changed(0)
@@ -173,6 +233,7 @@ class WatershedDelineationDialog(QDialog):
         pl = QVBoxLayout(panel)
         pl.setContentsMargins(4, 0, 0, 0)
         pl.setSpacing(0)
+        panel.setMinimumWidth(240)
         self.help_browser = QTextBrowser()
         self.help_browser.setOpenExternalLinks(True)
         pl.addWidget(self.help_browser)
@@ -199,7 +260,7 @@ class WatershedDelineationDialog(QDialog):
                 margin:3px 0;padding:5px 8px;border-radius:0 3px 3px 0;}
           .ok{background:#eafaf1;border-left:3px solid #1e8449;
               margin:3px 0;padding:5px 8px;border-radius:0 3px 3px 0;}
-          code{background:#eaecee;padding:1px 4px;border-radius:2px;font-size:9px;}
+          code{background:#eaecee;padding:1px 4px;border-radius:2px;font-size:10px;}
           p{margin:3px 0;}
         </style>
 
@@ -212,7 +273,9 @@ class WatershedDelineationDialog(QDialog):
         <b>Step 2</b> — D8 Flow Direction (<code>D8Pointer</code>)<br>
         <b>Step 3</b> — Flow Accumulation (<code>D8FlowAccumulation</code>)<br>
         <b>Step 4</b> — Extract Streams (<code>ExtractStreams</code>) — threshold from area or cell count<br>
-        <b>Step 5</b> — Vectorize streams → loaded to map
+        <b>Step 5</b> — Vectorize streams → loaded to map<br>
+        <b>Step 6</b> (option, on by default) — <b>WBT_AllDEM_Subbasins.shp</b> —
+        subbasins for the whole DEM with area, longest flow path and slopes
         </div>
         <div class="note">After Phase 1, inspect the stream network on the map.<br>
         Place outlet point(s) exactly on a stream cell, then run Phase 2.</div>
@@ -225,14 +288,8 @@ class WatershedDelineationDialog(QDialog):
         <b>Step 9</b> — UnnestBasins (optional)<br>
         <b>Step 10</b> — Longest Flow Path — whole watershed (optional)<br>
         <b>Step 11</b> — Subbasins raster (masked to watershed)<br>
-        <b>Step 12</b> — <b>WBT_Subbasins_Info.shp</b> — per-subbasin attributes<br>
-        <b>Step 13</b> — <b>WBT_AllDEM_Subbasins.shp</b> — full DEM subbasins
-        </div>
-
-        <h3>Phase 2 — No Outlet</h3>
-        <div class="step">
-        Skips steps 6–10. Runs <b>Subbasins</b> across the full DEM extent.<br>
-        Produces <b>WBT_AllDEM_Subbasins.shp</b> only.
+        <b>Step 12</b> — <b>WBT_Subbasins_Info.shp</b> — per-subbasin attributes
+        (reuses the Phase 1 subbasins when available)
         </div>
 
         <h3>Output attributes (Subbasins shapefiles)</h3>
@@ -242,7 +299,7 @@ class WatershedDelineationDialog(QDialog):
         <code>LFP_LEN</code> — longest flow path length (m)<br>
         <code>LFP_UP</code>, <code>LFP_DN</code> — upstream / downstream elevation<br>
         <code>LFP_SLP</code> — average slope (%)<br>
-        <code>SLP_EA</code> — equal-area slope % (Taylor-Schwartz)
+        <code>SLP_EA</code> — equal-area slope %: line through the outlet with the same area under it as the profile (2A/L²)
         </div>
 
         <h3>Tips</h3>
@@ -259,7 +316,9 @@ class WatershedDelineationDialog(QDialog):
     # runtime string concatenation (suppresses false-positive B608 warning)
     _HELP_HTML_PHASE1 = """
         <h2>🌊 Phase 1 — Stream Delineation</h2>
-        <p>Preprocesses your DEM and extracts a stream network using WhiteboxTools.</p>
+        <p>Preprocesses your DEM and extracts a stream network using the engine you choose
+        (WhiteboxTools, TauDEM or GRASS GIS). Each engine needs its own software installed — see
+        <a href="#eng_install">Installing the engines</a> below.</p>
 
         <h3>Steps</h3>
         <div class="step">
@@ -272,11 +331,19 @@ class WatershedDelineationDialog(QDialog):
 
         <div class="note">
           ⚠️ <b>Stream network is NOT loaded automatically.</b><br>
-          After Phase 1, click <b>"🗺 Load Streams / Load Catchment"</b> to add layers to the map.<br>
+          After Phase 1, click <b>"🗺 Load Phase 1 Layers" / "🗺 Load Phase 2 Layers"</b> to add layers to the map.<br>
           Then place outlet point(s) on the stream and run Phase 2.
         </div>
 
-        <h3>WhiteboxTools — Install &amp; Setup</h3>
+        <h3><a name="eng_install"></a>Installing the engines</h3>
+        <div class="step">
+          Install <b>one</b> engine, then select it in <b>Processing Engine</b>.
+          <b>WBT</b> is the easiest (no installer, just unzip). <b>TauDEM</b> needs an installer
+          plus MS-MPI. <b>GRASS</b> is only needed if you cannot use the other two.
+          Selecting an engine button jumps to its instructions here.
+        </div>
+
+        <h3><a name="eng_wbt"></a>WhiteboxTools — Install &amp; Setup</h3>
         <div class="dl">
           <b>Option A — Bundled ZIP (recommended)</b><br>
           Download WBT from the plugin repository:<br>
@@ -297,7 +364,7 @@ class WatershedDelineationDialog(QDialog):
           This adds WBT as a QGIS Processing provider; the plugin will detect it automatically.
         </div>
 
-        <h3>QGIS Version Compatibility</h3>
+        <h3>Setting the WBT path</h3>
         <div class="step">
           Click <b>Browse Folder…</b> and select the folder where you extracted WhiteboxTools.<br>
           The plugin will automatically find <code>whitebox_tools.exe</code> (Windows) or
@@ -309,6 +376,65 @@ class WatershedDelineationDialog(QDialog):
           • <code>C:\\WhiteboxTools_win_amd64\\WBT\\</code><br>
           • <code>~/WBT/</code> (Linux/macOS)<br>
           • QGIS Processing provider setting
+        </div>
+
+        <h3><a name="eng_taudem"></a>TauDEM — Install &amp; Setup (Windows)</h3>
+        <div class="dl">
+          <b>Step 1 — Install TauDEM</b><br>
+          Download the <b>TauDEM Complete Windows installer</b> from
+          <a href="https://hydrology.usu.edu/taudem/taudem5/downloads.html">
+          hydrology.usu.edu/taudem/taudem5/downloads.html</a> and run it. Click <b>Yes</b> to the
+          licence prompts for the bundled dependencies (GDAL, Visual C++ runtime).<br>
+          Executables are installed to <code>C:\\Program Files\\TauDEM\\TauDEM5Exe</code>.
+        </div>
+        <div class="dl">
+          <b>Step 2 — Install MS-MPI</b> (needed to run TauDEM)<br>
+          If <code>mpiexec.exe</code> is not already on your PC, download and run
+          <code>msmpisetup.exe</code> from the <b>Microsoft MPI</b> page:
+          <a href="https://learn.microsoft.com/en-us/message-passing-interface/microsoft-mpi">
+          learn.microsoft.com → Microsoft MPI</a>.<br>
+          It installs to <code>C:\\Program Files\\Microsoft MPI\\Bin\\mpiexec.exe</code>.
+        </div>
+        <div class="dl">
+          <b>Step 3 — Point the plugin at it</b><br>
+          Select <b>TauDEM</b>. Leave both fields blank to auto-detect, or click <b>…</b> next to
+          <b>TauDEM exe</b> and choose the <code>TauDEM5Exe</code> folder (it must contain
+          <code>pitremove.exe</code>), and next to <b>mpiexec</b> choose <code>mpiexec.exe</code>.<br>
+          Auto-detect looks in: the folder field, QGIS Processing settings,
+          <code>C:\\Program Files\\TauDEM\\TauDEM5Exe</code>, <code>C:\\TauDEM</code> and your
+          <code>PATH</code>. mpiexec is looked for in the field, <code>PATH</code> and
+          <code>C:\\Program Files\\Microsoft MPI\\Bin</code>.
+        </div>
+        <div class="note">
+          &#128161; <b>Linux / macOS:</b> install GDAL and MPI (e.g. <code>mpich</code>) with your
+          package manager, then build TauDEM from
+          <a href="https://github.com/dtarb/TauDEM">github.com/dtarb/TauDEM</a> and put it on your
+          <code>PATH</code>.<br>
+          If a run fails with <i>"mpiexec not found"</i> or <i>"pitremove not found"</i>, set the two
+          paths manually as above. A Windows firewall prompt on the first run is normal — allow it.
+        </div>
+
+        <h3><a name="eng_grass"></a>GRASS GIS — Install &amp; Setup</h3>
+        <div class="dl">
+          <b>Option A — OSGeo4W (recommended on Windows)</b><br>
+          Download the <b>OSGeo4W v2 installer</b> from
+          <a href="https://grass.osgeo.org/download/windows/">grass.osgeo.org/download/windows</a>,
+          choose <b>Advanced Install</b> and tick the <code>grass</code> package.<br>
+          GRASS is installed under <code>C:\\OSGeo4W\\apps\\grass\\grass84</code>.
+        </div>
+        <div class="dl">
+          <b>Option B — Standalone installer</b><br>
+          Use the standalone installer on the same download page.
+        </div>
+        <div class="dl">
+          <b>Setting the path</b><br>
+          Select <b>GRASS GIS</b>. Leave the field blank to auto-detect (the plugin looks for
+          <code>grass84</code>/<code>grass82</code> on <code>PATH</code> and in
+          <code>C:\\OSGeo4W</code>), or click <b>Browse Folder…</b> and choose the GRASS install
+          folder. If you installed a different GRASS version and it is not found, browse to its folder.
+        </div>
+        <div class="note">
+          &#9888;&#65039; GRASS results are limited (see below). Use WBT or TauDEM when you can.
         </div>
 
         <h3>Processing Engine</h3>
@@ -366,13 +492,12 @@ class WatershedDelineationDialog(QDialog):
           <b>Step 9</b> — UnnestBasins (optional)<br>
           <b>Step 10</b> — Longest Flow Path (optional)<br>
           <b>Step 11</b> — Subbasins raster (masked to watershed)<br>
-          <b>Step 12</b> ★ — <b>WBT_Subbasins_Info.shp</b> — per-subbasin attributes<br>
-          <b>Step 13</b> ★ — <b>WBT_AllDEM_Subbasins.shp</b> — full DEM subbasins
+          <b>Step 12</b> ★ — <b>WBT_Subbasins_Info.shp</b> — per-subbasin attributes
         </div>
 
-        <h3>Steps (no outlet)</h3>
-        <div class="step">
-          Steps 6–10 skipped. Produces <b>WBT_AllDEM_Subbasins.shp</b> only.
+        <div class="note">
+          Subbasins for the <b>whole DEM</b> (no outlet needed) are made in
+          <b>Phase 1</b> — option <i>Create All-DEM subbasins</i>. Phase 2 reuses them.
         </div>
 
         <h3>Output Attributes</h3>
@@ -382,7 +507,7 @@ class WatershedDelineationDialog(QDialog):
           <code>LFP_LEN</code> — longest flow path (m)<br>
           <code>LFP_UP</code>, <code>LFP_DN</code> — upstream/downstream elevation<br>
           <code>LFP_SLP</code> — average slope (%)<br>
-          <code>SLP_EA</code> — equal-area slope (Taylor-Schwartz)
+          <code>SLP_EA</code> — equal-area slope % (2A/L², line through the outlet)
         </div>
 
         <h3>CRS</h3>
@@ -451,8 +576,9 @@ class WatershedDelineationDialog(QDialog):
 
         <h3>ℹ️ Version Info</h3>
         <div class="step">
-          v1.0.0 — Initial release<br>
-          QGIS ≥ 3.16 · Python ≥ 3.9 · WhiteboxTools ≥ 2.3
+          Installed version: v{QCT_VERSION} — see the changelog in the plugin
+          manager for what changed.<br>
+          QGIS 3.16 – 4.x · Python ≥ 3.9 · WhiteboxTools ≥ 2.3
         </div>
     """
 
@@ -470,7 +596,7 @@ class WatershedDelineationDialog(QDialog):
               margin:3px 0;padding:5px 8px;border-radius:0 3px 3px 0;}
           .dl{background:#f0eafb;border-left:3px solid #7d3c98;
               margin:3px 0;padding:5px 8px;border-radius:0 3px 3px 0;}
-          code{background:#eaecee;padding:1px 4px;border-radius:2px;font-size:9px;}
+          code{background:#eaecee;padding:1px 4px;border-radius:2px;font-size:10px;}
           a{color:#1a5276;}
           p{margin:3px 0;}
           li{margin:2px 0;}
@@ -479,35 +605,47 @@ class WatershedDelineationDialog(QDialog):
     def _help_html_phase1(self):
         # nosec B608 - static HTML string, not a SQL query
         css = self._HELP_CSS
-        return css + self._HELP_HTML_PHASE1
+        return (css + self._HELP_HTML_PHASE1).replace(
+            "{QCT_VERSION}", _plugin_version())
 
     def _help_html_phase2(self):
         # nosec B608 - static HTML string, not a SQL query
         css = self._HELP_CSS
-        return css + self._HELP_HTML_PHASE2
+        return (css + self._HELP_HTML_PHASE2).replace(
+            "{QCT_VERSION}", _plugin_version())
 
     def _help_html_log(self):
         # nosec B608 - static HTML string, not a SQL query
         css = self._HELP_CSS
-        return css + self._HELP_HTML_LOG
+        return (css + self._HELP_HTML_LOG).replace(
+            "{QCT_VERSION}", _plugin_version())
 
     def _btn_style(self, colour):
         return ""  # use native Qt style
 
     # ══════════════════════════════════════════════════ Phase 1 tab ══
     def _build_phase1_tab(self):
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
         inner = QWidget()
-        lay = QVBoxLayout(inner)
-        lay.setSpacing(8)
+        root = QVBoxLayout(inner)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+        cols = QHBoxLayout()
+        cols.setSpacing(10)
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        cols.addLayout(left, 1)
+        cols.addLayout(right, 1)
+        root.addLayout(cols, 1)
+        lay = left          # left column: input, output, engine
 
         # Banner
         banner = QLabel(
-            "PHASE 1 — Steps 1–5\n"
-            "Fill DEM  →  D8 Direction  →  Flow Accumulation  →  Extract Streams  →  Vectorize\n"
-            "After Phase 1, the stream network is added to your map so you can accurately\n"
-            "place outlet points on the stream, then proceed to Phase 2.")
+            "PHASE 1 — Steps 1–6:  Fill DEM → D8 Direction → Flow Accumulation → "
+            "Extract Streams → Vectorize → All-DEM subbasins (option).  Load the Phase 1 "
+            "layers afterwards so you can place outlet points on the streams, then "
+            "continue to Phase 2.")
         banner.setWordWrap(True)
         banner.setStyleSheet(
             "background:#e8f4fd;border:1px solid #2c5f8a;border-radius:4px;"
@@ -584,7 +722,7 @@ class WatershedDelineationDialog(QDialog):
             "TauDEM — recommended. Full output, comparable accuracy. Requires MS-MPI.\n"
             "GRASS — limited: stream vectorization may have gaps/artifacts. Use WBT or TauDEM for best results.")
         eng_note.setWordWrap(True)
-        eng_note.setStyleSheet("font-size:9px;color:#555;")
+        eng_note.setStyleSheet("font-size:10px;color:#555;")
         eg.addWidget(eng_note)
 
         # ── WBT path widget (shown when WBT selected) ──────────────────
@@ -604,7 +742,7 @@ class WatershedDelineationDialog(QDialog):
             "ℹ️  Select the folder containing <b>whitebox_tools.exe</b> — "
             "the plugin will find the executable automatically.")
         wbt_note.setWordWrap(True)
-        wbt_note.setStyleSheet("font-size:9px;")
+        wbt_note.setStyleSheet("font-size:10px;")
         ww.addWidget(wbt_note)
         eg.addWidget(self.wbt_widget)
 
@@ -626,7 +764,7 @@ class WatershedDelineationDialog(QDialog):
             "(e.g. <code>C:\\OSGeo4W\\apps\\grass\\grass84</code>). "
             "Leave blank to auto-detect.")
         grass_note.setWordWrap(True)
-        grass_note.setStyleSheet("font-size:9px;")
+        grass_note.setStyleSheet("font-size:10px;")
         gw.addWidget(grass_note)
         eg.addWidget(self.grass_widget)
         self.grass_widget.setVisible(False)
@@ -642,7 +780,8 @@ class WatershedDelineationDialog(QDialog):
         self.taudem_edit.setPlaceholderText(
             "TauDEM5Exe folder (auto-detected if blank)…")
         taudem_btn = QPushButton("…")
-        taudem_btn.setFixedWidth(28)
+        taudem_btn.setStyleSheet("padding:3px 2px;")
+        taudem_btn.setFixedWidth(40)
         taudem_btn.clicked.connect(self._browse_taudem_folder)
         tr.addWidget(QLabel("TauDEM exe:"))
         tr.addWidget(self.taudem_edit, 1)
@@ -655,7 +794,8 @@ class WatershedDelineationDialog(QDialog):
         self.mpiexec_edit.setPlaceholderText(
             "mpiexec.exe path (auto-detected if blank)…")
         mpi_btn = QPushButton("…")
-        mpi_btn.setFixedWidth(28)
+        mpi_btn.setStyleSheet("padding:3px 2px;")
+        mpi_btn.setFixedWidth(40)
         mpi_btn.clicked.connect(self._browse_mpiexec)
         mr.addWidget(QLabel("mpiexec:"))
         mr.addWidget(self.mpiexec_edit, 1)
@@ -667,7 +807,7 @@ class WatershedDelineationDialog(QDialog):
             "If mpiexec not found, browse to its location "
             "(e.g. C:\\Program Files\\Microsoft MPI\\Bin\\mpiexec.exe).")
         taudem_note.setWordWrap(True)
-        taudem_note.setStyleSheet("font-size:9px;")
+        taudem_note.setStyleSheet("font-size:10px;")
         tw.addWidget(taudem_note)
         self.taudem_widget.setLayout(tw)
         eg.addWidget(self.taudem_widget)
@@ -675,6 +815,9 @@ class WatershedDelineationDialog(QDialog):
 
 
         lay.addWidget(eng_g)
+
+        left.addStretch()
+        lay = right         # right column: parameters + outputs
 
         # ── Phase 1 Parameters ─────────────────────────────────────────────
         par_g = QGroupBox("⚙️  Phase 1 Parameters")
@@ -705,7 +848,7 @@ class WatershedDelineationDialog(QDialog):
         area_note = QLabel(
             "💡 Lower threshold = denser streams (more subbasins).   "
             "Example: 50 ha, 1 m DEM → 500,000 cells.")
-        area_note.setStyleSheet("")
+        area_note.setWordWrap(True)
         pf.addRow("", area_note)
 
         # Fill depressions
@@ -727,6 +870,17 @@ class WatershedDelineationDialog(QDialog):
         self.log_check = QCheckBox("Log-transform flow accumulation output?")
         pf.addRow("Flow Accumulation:", self.log_check)
 
+        # All-DEM subbasins (moved here from Phase 2: needs no outlet)
+        self.alldem_check = QCheckBox(
+            "Create All-DEM subbasins (area, longest flow path, slopes)")
+        self.alldem_check.setChecked(True)
+        self.alldem_check.setToolTip(
+            "Builds WBT_AllDEM_Subbasins.shp for the whole DEM at the end of "
+            "Phase 1.\nPhase 2 reuses these subbasins. Untick for a faster "
+            "streams-only run.")
+        self.alldem_check.toggled.connect(self._on_alldem_toggled)
+        pf.addRow("Subbasins:", self.alldem_check)
+
         lay.addWidget(par_g)
 
         # ── Phase 1 Output Layers ──────────────────────────────────────────
@@ -736,7 +890,8 @@ class WatershedDelineationDialog(QDialog):
                 self.PHASE1_OUTPUTS,
                 key_set=None))
 
-        lay.addStretch()
+        right.addStretch()
+        lay = root
 
         # ── Phase 1 action bar (inside tab) ───────────────────────────────
         from qgis.PyQt.QtWidgets import QFrame
@@ -749,7 +904,7 @@ class WatershedDelineationDialog(QDialog):
         self.p1_progress.setRange(0, 100)
         self.p1_progress.setTextVisible(True)
         self.p1_progress.setFixedHeight(18)
-        self.p1_load_btn = QPushButton("🗺  Load Streams")
+        self.p1_load_btn = QPushButton("🗺  Load Phase 1 Layers")
         self.p1_load_btn.setEnabled(False)
         self.p1_load_btn.clicked.connect(lambda: self.on_load_layers(phase=1))
         p1_bar.addWidget(self.p1_btn)
@@ -757,8 +912,7 @@ class WatershedDelineationDialog(QDialog):
         p1_bar.addWidget(self.p1_load_btn)
         lay.addLayout(p1_bar)
 
-        scroll.setWidget(inner)
-        return scroll
+        return inner
 
     def _toggle_dem(self, map_mode):
         self.dem_src_file.setChecked(not map_mode)
@@ -771,11 +925,20 @@ class WatershedDelineationDialog(QDialog):
 
     # ══════════════════════════════════════════════════ Phase 2 tab ══
     def _build_phase2_tab(self):
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
         inner = QWidget()
-        lay = QVBoxLayout(inner)
-        lay.setSpacing(8)
+        root = QVBoxLayout(inner)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+        cols = QHBoxLayout()
+        cols.setSpacing(10)
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        cols.addLayout(left, 1)
+        cols.addLayout(right, 1)
+        root.addLayout(cols, 1)
+        lay = left          # left column: mode + outlet picking
 
         # Banner
         self.p2_banner = QLabel(
@@ -785,27 +948,7 @@ class WatershedDelineationDialog(QDialog):
 
         lay.addWidget(self.p2_banner)
 
-        # ── No-outlet option ───────────────────────────────────────────────
-        mode_g = QGroupBox("Delineation Mode")
-        mg = QVBoxLayout(mode_g)
-
-        self.no_outlet_check = QCheckBox(
-            "No outlet point — generate all subbasins across the entire DEM")
-        self.no_outlet_check.setStyleSheet("")
-        self.no_outlet_check.toggled.connect(self._on_no_outlet_toggled)
-        mg.addWidget(self.no_outlet_check)
-
-        mode_note = QLabel(
-            "☑  No outlet: skips steps 6–10 (snap/watershed/unnest/LFP).\n"
-            "       Produces WBT_AllDEM_Subbasins.shp for the entire DEM extent.\n\n"
-            "☐  With outlet: delineates watershed to your pour point(s) first,\n"
-            "       then creates WBT_Subbasins_Info.shp masked to the watershed\n"
-            "       AND WBT_AllDEM_Subbasins.shp for the full DEM.")
-        mode_note.setStyleSheet("")
-        mg.addWidget(mode_note)
-        lay.addWidget(mode_g)
-
-        # ── Outlet input (hidden when no_outlet_check is ticked) ──────────
+        # ── Outlet input ───────────────────────────────────────────────────
         self.outlet_section = QWidget()
         ol = QVBoxLayout(self.outlet_section)
         ol.setContentsMargins(0, 0, 0, 0)
@@ -833,16 +976,16 @@ class WatershedDelineationDialog(QDialog):
         og.addLayout(pick_row)
 
         self.outlet_point_label = QLabel("No outlet points picked yet.")
-        self.outlet_point_label.setStyleSheet("color:#666;font-size:9px;")
+        self.outlet_point_label.setStyleSheet("color:#666;font-size:10px;")
         og.addWidget(self.outlet_point_label)
 
         pick_note = QLabel(
-            "💡 Click <b>Pick Outlets on Map</b>, then click directly on the stream network.\n"
-            "   Multiple clicks = multiple outlets. Click <b>Done Picking</b> when finished.\n"
-            "   OR select an existing point layer below.")
+            "💡 Click <b>Pick Outlets on Map</b>, then click directly on the stream "
+            "network. Multiple clicks = multiple outlets. Click <b>Done Picking</b> "
+            "when finished — or select an existing point layer below.")
         pick_note.setWordWrap(True)
         pick_note.setStyleSheet(
-            "font-size:9px;color:#444;background:#f0f4f8;"
+            "font-size:10px;color:#444;background:#f0f4f8;"
             "border:1px solid #ccd;border-radius:3px;padding:5px;")
         og.addWidget(pick_note)
 
@@ -878,6 +1021,14 @@ class WatershedDelineationDialog(QDialog):
         og.addWidget(self.outlet_file_w)
         self.outlet_file_w.setVisible(False)
         ol.addWidget(out_g)
+        lay.addWidget(self.outlet_section)
+        left.addStretch()
+
+        # right column: snapping, options, parameters, outputs
+        self.outlet_section_b = QWidget()
+        ol = QVBoxLayout(self.outlet_section_b)
+        ol.setContentsMargins(0, 0, 0, 0)
+        ol.setSpacing(6)
 
         # ── Snap distance ──────────────────────────────────────────────────
         snap_g = QGroupBox("Outlet Snapping  (Step 6)")
@@ -890,7 +1041,7 @@ class WatershedDelineationDialog(QDialog):
         sf.addRow("Max snap distance:", self.snap_spin)
         snap_note = QLabel(
             "💡 Must be larger than DEM cell size. Moves outlet onto nearest stream cell.")
-        snap_note.setStyleSheet("")
+        snap_note.setWordWrap(True)
         sf.addRow("", snap_note)
         ol.addWidget(snap_g)
 
@@ -907,7 +1058,8 @@ class WatershedDelineationDialog(QDialog):
         of.addRow("", self.run_lfp_check)
         ol.addWidget(opt_g)
 
-        lay.addWidget(self.outlet_section)
+        lay = right
+        lay.addWidget(self.outlet_section_b)
 
         # ── Phase 2 Parameters (ESRI pointer — shared with phase1) ────────
         p2par_g = QGroupBox("⚙️  Phase 2 Parameters")
@@ -915,14 +1067,14 @@ class WatershedDelineationDialog(QDialog):
         self.p2_esri_note = QLabel(
             "D8 pointer scheme is shared with Phase 1 setting above.\n"
             "Re-run Phase 1 first if you change the scheme.")
-        self.p2_esri_note.setStyleSheet("")
+        self.p2_esri_note.setWordWrap(True)
         p2f.addRow("", self.p2_esri_note)
         lay.addWidget(p2par_g)
 
         # ── Phase 2 Output Layers ──────────────────────────────────────────
         KEY = {"WBT_ExtractStreams_vector.shp", "outlet_snapped.shp",
                "WBT_Watershed_Boundary.shp", "WBT_LongestFlowPath.shp",
-               "WBT_Subbasins_Info.shp", "WBT_AllDEM_Subbasins.shp"}
+               "WBT_Subbasins_Info.shp"}
         self.p2_outputs_group = self._build_outputs_group(
             "Phase 2 Outputs — Add to map after run",
             self.PHASE2_OUTPUTS, key_set=KEY)
@@ -930,10 +1082,11 @@ class WatershedDelineationDialog(QDialog):
 
         # ── Status ─────────────────────────────────────────────────────────
         self.p2_status = QLabel("Phase 1 not yet run.")
-        self.p2_status.setStyleSheet("")
+        self.p2_status.setWordWrap(True)
         lay.addWidget(self.p2_status)
 
-        lay.addStretch()
+        right.addStretch()
+        lay = root
 
         # ── Phase 2 action bar (inside tab) ───────────────────────────────
         from qgis.PyQt.QtWidgets import QFrame as _QF2
@@ -947,7 +1100,7 @@ class WatershedDelineationDialog(QDialog):
         self.p2_progress.setRange(0, 100)
         self.p2_progress.setTextVisible(True)
         self.p2_progress.setFixedHeight(18)
-        self.p2_load_btn = QPushButton("🗺  Load Catchment")
+        self.p2_load_btn = QPushButton("🗺  Load Phase 2 Layers")
         self.p2_load_btn.setEnabled(False)
         self.p2_load_btn.clicked.connect(lambda: self.on_load_layers(phase=2))
         p2_bar_lay.addWidget(self.p2_btn)
@@ -955,28 +1108,15 @@ class WatershedDelineationDialog(QDialog):
         p2_bar_lay.addWidget(self.p2_load_btn)
         lay.addLayout(p2_bar_lay)
 
-        scroll.setWidget(inner)
-        return scroll
+        return inner
 
-    def _on_no_outlet_toggled(self, checked):
-        """Show/hide outlet section and update Phase 2 output checkboxes."""
-        self.outlet_section.setVisible(not checked)
-        # When no-outlet, grey out outlet-only outputs
-        OUTLET_ONLY = {"outlet_snapped.shp", "WBT_Watershed.tif",
-                       "WBT_Watershed_Boundary.shp", "WBT_UnnestBasins.tif",
-                       "WBT_LongestFlowPath.shp", "WBT_Subbasins.tif",
-                       "WBT_Subbasins_Info.shp"}
-        for fname, chk in self._out_checks.items():
-            if fname in OUTLET_ONLY:
-                chk.setEnabled(not checked)
-                if checked:
-                    chk.setChecked(False)
-        # Update button label
-        if checked:
-            self.p2_btn.setText(
-                "▶  Run Phase 2  (Full-DEM Subbasins, no outlet)")
-        else:
-            self.p2_btn.setText("▶  Run Phase 2  (→ Watershed / Subbasins)")
+    def _on_alldem_toggled(self, checked):
+        """All-DEM output can only be loaded when Phase 1 creates it."""
+        chk = self._out_checks.get("WBT_AllDEM_Subbasins.shp")
+        if chk is not None:
+            chk.setEnabled(checked)
+            if not checked:
+                chk.setChecked(False)
 
     def _toggle_outlet(self, map_mode):
         self.out_src_file.setChecked(not map_mode)
@@ -1003,7 +1143,7 @@ class WatershedDelineationDialog(QDialog):
         self.outlet_point_label.setText(
             f"🖱️  Click on the stream network to add outlet points…{crs_note}")
         self.outlet_point_label.setStyleSheet(
-            "color:#1a5276;font-size:9px;font-weight:bold;")
+            "color:#1a5276;font-size:10px;font-weight:bold;")
         # Minimise dialog so canvas is accessible
         self.showMinimized()
 
@@ -1048,7 +1188,7 @@ class WatershedDelineationDialog(QDialog):
             self.outlet_point_label.setText(
                 f"📍 {n} point{'s' if n != 1 else ''} saved — click map to add more")
             self.outlet_point_label.setStyleSheet(
-                "color:#1e8449;font-size:9px;font-weight:bold;")
+                "color:#1e8449;font-size:10px;font-weight:bold;")
             self._update_outlet_scratch_layer()
             self._map_tool.canvasClicked.connect(self._on_canvas_clicked)
 
@@ -1057,7 +1197,7 @@ class WatershedDelineationDialog(QDialog):
             self.outlet_point_label.setText(
                 f"Point discarded — click again to pick ({n} saved so far)")
             self.outlet_point_label.setStyleSheet(
-                "color:#b7770d;font-size:9px;font-weight:bold;")
+                "color:#b7770d;font-size:10px;font-weight:bold;")
             self._map_tool.canvasClicked.connect(self._on_canvas_clicked)
 
     def _outlet_layer_is_valid(self):
@@ -1126,14 +1266,13 @@ class WatershedDelineationDialog(QDialog):
         n = len(self._outlet_points)
         if n == 0:
             self.outlet_point_label.setText("No outlet points picked.")
-            self.outlet_point_label.setStyleSheet("color:#666;font-size:9px;")
+            self.outlet_point_label.setStyleSheet("color:#666;font-size:10px;")
         else:
             self.outlet_point_label.setText(
                 f"✅ {n} outlet point{'s' if n != 1 else ''} ready for Phase 2.")
             self.outlet_point_label.setStyleSheet(
-                "color:#1e8449;font-size:9px;font-weight:bold;")
-        self.showNormal()
-        self.raise_()
+                "color:#1e8449;font-size:10px;font-weight:bold;")
+        self._restore_window()
 
     def _clear_outlet_points(self):
         self._outlet_points.clear()
@@ -1144,7 +1283,7 @@ class WatershedDelineationDialog(QDialog):
                 pass
         self._outlet_layer = None
         self.outlet_point_label.setText("Outlet points cleared.")
-        self.outlet_point_label.setStyleSheet("color:#666;font-size:9px;")
+        self.outlet_point_label.setStyleSheet("color:#666;font-size:10px;")
 
     def _save_picked_outlets_to_shp(self, output_dir):
         """
@@ -1245,7 +1384,7 @@ class WatershedDelineationDialog(QDialog):
         for lbl, state in [
                 ("✅ All", True), ("☐ None", False), ("⭐ Key", None)]:
             btn = QPushButton(lbl)
-            btn.setStyleSheet("font-size:9px;padding:2px 8px;")
+            btn.setStyleSheet("font-size:10px;padding:2px 8px;")
             fnames = [f for f, _, _, _ in outputs]
             _state = state
             _key = key_set
@@ -1294,7 +1433,7 @@ class WatershedDelineationDialog(QDialog):
         w = QWidget()
         lay = QVBoxLayout(w)
         tb = QTextBrowser()
-        tb.setHtml(self._steps_html())
+        tb.setHtml(self._steps_html().replace("{QCT_VERSION}", _plugin_version()))
         tb.setOpenExternalLinks(True)
         lay.addWidget(tb)
         return w
@@ -1321,9 +1460,9 @@ class WatershedDelineationDialog(QDialog):
           .auth{color:#999;font-size:10px;}
         </style>
         <h3>QCivilTools – Watershed Delineation (WhiteboxTools) — Two-Phase Workflow</h3>
-        <p class="auth">Author: Dat Vu | https://github.com/datmast-cmd | v1.0.0</p>
+        <p class="auth">Author: Dat Vu | https://github.com/datmast-cmd | v{QCT_VERSION}</p>
 
-        <div class="ph">⚡ PHASE 1 — DEM Preprocessing &amp; Stream Network (Steps 1–5)</div>
+        <div class="ph">⚡ PHASE 1 — DEM Preprocessing, Stream Network &amp; All-DEM Subbasins (Steps 1–6)</div>
         <div class="s"><span class="num">Step 1</span> — Fill Depressions<br>
           <span class="t">FillDepressionsWangAndLiu</span> → WBT_Filled_DEM.tif</div>
         <div class="s"><span class="num">Step 2</span> — D8 Flow Direction<br>
@@ -1336,8 +1475,11 @@ class WatershedDelineationDialog(QDialog):
         <div class="s"><span class="num">Step 5</span> — Vectorize Stream Network<br>
           <span class="t">RasterStreamsToVector</span> → WBT_ExtractStreams_vector.shp<br>
           <span class="io">→ Stream network loaded to map. <b>Place outlet points on the stream then run Phase 2.</b></span></div>
+        <div class="n"><span class="nnum">Step 6 ★</span> — All-DEM Subbasins (option, on by default)<br>
+          → <b>WBT_AllDEM_Subbasins.shp</b><br>
+          <span class="io">All subbasins across the full DEM with AREA, LFP_LEN and slope attributes.</span></div>
 
-        <div class="ph">🎯 PHASE 2 — WITH OUTLET (Steps 6–13)</div>
+        <div class="ph">🎯 PHASE 2 — WITH OUTLET (Steps 6–12)</div>
         <div class="s"><span class="num">Step 6</span> — Snap Pour Points<br>
           <span class="t">JensonSnapPourPoints</span> → outlet_snapped.shp</div>
         <div class="s"><span class="num">Step 7</span> — Delineate Watershed<br>
@@ -1352,17 +1494,6 @@ class WatershedDelineationDialog(QDialog):
           <span class="t">Subbasins + mask</span> → WBT_Subbasins.tif</div>
         <div class="n"><span class="nnum">Step 12 ★</span> — Subbasin Info Shapefile (watershed-masked)<br>
           → <b>WBT_Subbasins_Info.shp</b></div>
-        <div class="n"><span class="nnum">Step 13 ★</span> — All-DEM Subbasins<br>
-          → <b>WBT_AllDEM_Subbasins.shp</b></div>
-
-        <div class="ph">🗺️  PHASE 2 — NO OUTLET (Steps 11 &amp; 13 only)</div>
-        <div class="skip"><span class="snum">Steps 6–10</span> — Skipped (no pour point)</div>
-        <div class="n"><span class="nnum">Step 11 ★</span> — Subbasins (full DEM)<br>
-          <span class="t">Subbasins</span> → used internally</div>
-        <div class="skip"><span class="snum">Step 12</span> — Skipped (no watershed boundary)</div>
-        <div class="n"><span class="nnum">Step 13 ★</span> — All-DEM Subbasins<br>
-          → <b>WBT_AllDEM_Subbasins.shp</b><br>
-          <span class="io">All subbasins across the full DEM with AREA, LFP_LEN, slope attributes.</span></div>
         """
 
     # ════════════════════════════════════════════════════ Log tab ══
@@ -1370,6 +1501,8 @@ class WatershedDelineationDialog(QDialog):
         w = QWidget()
         lay = QVBoxLayout(w)
         self.log_text = QTextEdit()
+        # Keep the log bounded so a very chatty run can never exhaust memory
+        self.log_text.document().setMaximumBlockCount(3000)
         self.log_text.setReadOnly(True)
         self.log_text.setStyleSheet(
             "QTextEdit{background:#1e1e1e;color:#d4d4d4;"
@@ -1390,6 +1523,13 @@ class WatershedDelineationDialog(QDialog):
         self.wbt_widget.setVisible(self.rb_wbt.isChecked())
         self.taudem_widget.setVisible(self.rb_taudem.isChecked())
         self.grass_widget.setVisible(self.rb_grass.isChecked())
+        # Scroll the Phase 1 help to the selected engine's install instructions
+        if _checked and getattr(self, "help_browser", None) is not None \
+                and self.tabs.currentIndex() == 0:
+            anchor = ("eng_taudem" if self.rb_taudem.isChecked()
+                      else "eng_grass" if self.rb_grass.isChecked()
+                      else "eng_wbt")
+            self.help_browser.scrollToAnchor(anchor)
 
     def _browse_wbt_folder(self):
         folder = QFileDialog.getExistingDirectory(
@@ -1628,6 +1768,7 @@ class WatershedDelineationDialog(QDialog):
             "channel_threshold": self.threshold_spin.value(),
             "min_catchment_area_ha": self.min_area_spin.value()
             if self.use_area_check.isChecked() else 0,
+            "alldem_subbasins": self.alldem_check.isChecked(),
         }
 
         self.log_text.clear()
@@ -1641,6 +1782,7 @@ class WatershedDelineationDialog(QDialog):
         proc = self.processor
         proc.log_callback = None
         proc.progress_callback = None
+        proc._active_phase = 1
 
         self.worker = WorkerThread(proc.run_phase1, params)
         self.worker.log_signal.connect(self.append_log)
@@ -1662,19 +1804,18 @@ class WatershedDelineationDialog(QDialog):
             self.p1_load_btn.setEnabled(True)
             self.p1_progress.setValue(100)
             self.status_label.setText(
-                "✅ Phase 1 done — click 'Load Selected Outputs' to view streams, then run Phase 2.")
+                "✅ Phase 1 done — click 'Load Phase 1 Layers' to view streams, then run Phase 2.")
             self.p2_banner.setText(
                 "✅  Phase 1 complete! Outputs saved to disk.\n"
-                "    Click '🗺 Load Selected Outputs' to add the stream network to the map.\n"
+                "    Click '🗺 Load Phase 1 Layers' to add the stream network to the map.\n"
                 "    Then:\n"
                 "    • Use '📍 Pick Outlets on Map' to click outlet points on the stream, OR\n"
-                "    • Select an existing outlet layer\n"
-                "    • Tick 'No outlet point' to run full-DEM subbasins directly.")
+                "    • Select an existing outlet layer.")
             self.p2_status.setText("Phase 1 ✅ complete.")
             QMessageBox.information(
                 self, "Phase 1 Complete", "Phase 1 outputs saved.\n\n"
                 "Next steps:\n"
-                "  1. Tick outputs to load, click '🗺 Load Selected Outputs'\n"
+                "  1. Tick outputs to load, click '🗺 Load Phase 1 Layers'\n"
                 "  2. Inspect the stream network on the map\n"
                 "  3. In Phase 2 tab: pick outlet points or select existing layer\n"
                 "  4. Click Run Phase 2")
@@ -1696,43 +1837,39 @@ class WatershedDelineationDialog(QDialog):
         import time as _time
         self._phase2_run_time = _time.time()
 
-        no_outlet = self.no_outlet_check.isChecked()
         output_dir = self._get_output_dir() or self._output_dir
 
-        if not no_outlet:
-            # Priority: picked map points > layer/file selection
-            if self._outlet_points:
-                outlet_path = self._save_picked_outlets_to_shp(output_dir)
-                if not outlet_path:
-                    QMessageBox.warning(
-                        self,
-                        "Outlet Save Failed",
-                        "Could not save picked outlet points to shapefile.\n"
-                        "Please check the output directory is writable.")
-                    return
-            else:
-                outlet_path = self._get_outlet_path()
-                if not outlet_path or not os.path.exists(outlet_path):
-                    QMessageBox.warning(
-                        self, "Input Error", "No outlet points found.\n\n"
-                        "Either:\n"
-                        "  • Use '📍 Pick Outlets on Map' to click on the stream, OR\n"
-                        "  • Select an existing outlet point layer,\n"
-                        "  • OR tick 'No outlet point' to generate all subbasins.")
-                    return
-                if os.path.basename(outlet_path).lower(
-                ).startswith("outlet_snapped"):
-                    reply = QMessageBox.question(
-                        self, "Check Outlet Layer",
-                        "The selected outlet layer appears to be 'outlet_snapped' — "
-                        "the output from a previous run.\n\n"
-                        "WBT needs your ORIGINAL outlet points (before snapping).\n\n"
-                        "Continue anyway?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-                    if reply == QMessageBox.StandardButton.No:
-                        return
+        # Priority: picked map points > layer/file selection
+        if self._outlet_points:
+            outlet_path = self._save_picked_outlets_to_shp(output_dir)
+            if not outlet_path:
+                QMessageBox.warning(
+                    self,
+                    "Outlet Save Failed",
+                    "Could not save picked outlet points to shapefile.\n"
+                    "Please check the output directory is writable.")
+                return
         else:
-            outlet_path = ""
+            outlet_path = self._get_outlet_path()
+            if not outlet_path or not os.path.exists(outlet_path):
+                QMessageBox.warning(
+                    self, "Input Error", "No outlet points found.\n\n"
+                    "Either:\n"
+                    "  • Use '📍 Pick Outlets on Map' to click on the stream, OR\n"
+                    "  • Select an existing outlet point layer.\n\n"
+                    "All-DEM subbasins (no outlet) are created in Phase 1.")
+                return
+            if os.path.basename(outlet_path).lower(
+            ).startswith("outlet_snapped"):
+                reply = QMessageBox.question(
+                    self, "Check Outlet Layer",
+                    "The selected outlet layer appears to be 'outlet_snapped' — "
+                    "the output from a previous run.\n\n"
+                    "WBT needs your ORIGINAL outlet points (before snapping).\n\n"
+                    "Continue anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+                if reply == QMessageBox.StandardButton.No:
+                    return
 
         params = {
             "outlet_path": outlet_path,
@@ -1746,16 +1883,18 @@ class WatershedDelineationDialog(QDialog):
             "snap_distance": self.snap_spin.value(),
             "run_unnest": self.run_unnest_check.isChecked(),
             "run_longest_flow": self.run_lfp_check.isChecked(),
-            "no_outlet": no_outlet,
         }
 
-        mode_lbl = "Full-DEM subbasins (no outlet)" if no_outlet else "outlet → watershed → subbasins"
-        self._set_busy(True)
+        mode_lbl = "outlet → watershed → subbasins"
+        self._set_busy(True, phase=2)
+        if self.p2_progress:
+            self.p2_progress.setValue(0)
         self.status_label.setText(f"Phase 2 running — {mode_lbl}…")
 
         proc = self.processor
         proc.log_callback = None
         proc.progress_callback = None
+        proc._active_phase = 2
 
         self.worker = WorkerThread(proc.run_phase2_wbt, params)
         self.worker.log_signal.connect(self.append_log)
@@ -1776,19 +1915,32 @@ class WatershedDelineationDialog(QDialog):
             return
         self.status_label.setText(
             "Phase 2: building subbasin shapefiles (steps 12–13)…")
-        if self.progress_bar:
-            self.progress_bar.setValue(85)
+        if self.p2_progress:
+            self.p2_progress.setValue(max(self.p2_progress.value(), 85))
         self._phase2_ctx = ctx
         QTimer.singleShot(0, self._run_phase2_qgis_deferred)
 
     def _run_phase2_qgis_deferred(self):
         ctx = getattr(self, "_phase2_ctx", None)
         proc = self.processor
-        proc.log_callback = self.append_log
-        proc.progress_callback = self.progress_bar.setValue
+        # Steps 12-13 run on the GUI thread: repaint after every update so the
+        # progress bar and log keep moving (user input stays blocked meanwhile).
+        from qgis.PyQt.QtCore import QCoreApplication, QEventLoop
+        _flags = QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+
+        def _gui_log(msg, lvl="INFO"):
+            self.append_log(msg, lvl)
+            QCoreApplication.processEvents(_flags)
+
+        def _gui_progress(val):
+            self.p2_progress.setValue(max(self.p2_progress.value(), int(val)))
+            QCoreApplication.processEvents(_flags)
+
+        proc.log_callback = _gui_log
+        proc.progress_callback = _gui_progress
         try:
             ok, msg = proc.run_phase2_qgis(ctx)
-        except Exception as _exc:  # noqa: BLE001 - phase2 must catch all
+        except Exception:  # noqa: BLE001  # nosec - phase2 must catch all
             import traceback
             ok = False
             msg = traceback.format_exc()
@@ -1808,7 +1960,7 @@ class WatershedDelineationDialog(QDialog):
             self._outlet_layer = None
             self.outlet_point_label.setText(
                 "✅ Run complete. Pick new outlet points for next run.")
-            self.outlet_point_label.setStyleSheet("color:#666;font-size:9px;")
+            self.outlet_point_label.setStyleSheet("color:#666;font-size:10px;")
             QMessageBox.information(self, "Complete", msg)
         else:
             self.status_label.setText("❌ Phase 2 QGIS error.")
@@ -1955,9 +2107,40 @@ class WatershedDelineationDialog(QDialog):
         else:
             self._load_output_list(self.PHASE2_OUTPUTS, out, self._phase2_run_time)
 
+    @staticmethod
+    def _same_file(a, b):
+        def norm(p):
+            return os.path.normcase(os.path.normpath(os.path.abspath(p)))
+        try:
+            return norm(a) == norm(b)
+        except (TypeError, ValueError):
+            return False
+
+    def _find_loaded_layer(self, fpath):
+        """A layer already in the project that reads fpath, or None."""
+        for lyr in QgsProject.instance().mapLayers().values():
+            try:
+                src = lyr.source().split("|")[0]
+            except (AttributeError, RuntimeError):
+                continue
+            if src and self._same_file(src, fpath):
+                return lyr
+        return None
+
+    def _refresh_existing(self, lyr):
+        """Reload a layer already in the map instead of adding a duplicate."""
+        try:
+            lyr.reload()
+            lyr.triggerRepaint()
+        except (AttributeError, RuntimeError):
+            pass
+        if lyr.id() not in self._loaded_layer_ids:
+            self._loaded_layer_ids.append(lyr.id())
+
     def _load_output_list(self, outputs, out, run_time=0.0):
-        """Load output layers, skipping any file older than run_time (epoch seconds)."""
-        loaded = skipped = stale = 0
+        """Load output layers, skipping any file older than run_time (epoch seconds).
+        A file already shown in the map is refreshed, never loaded twice."""
+        loaded = skipped = stale = existing = 0
         dem_crs = self._dem_crs
         for fname, display, ftype, _ in outputs:
             chk = self._out_checks.get(fname)
@@ -1971,6 +2154,11 @@ class WatershedDelineationDialog(QDialog):
                         break
                     if run_time > 0 and os.path.getmtime(fp) < run_time - 30:
                         stale += 1
+                        continue
+                    _ex = self._find_loaded_layer(fp)
+                    if _ex is not None:
+                        self._refresh_existing(_ex)
+                        existing += 1
                         continue
                     lyr = QgsRasterLayer(fp, f"UnnestBasins_{i}")
                     if lyr.isValid():
@@ -1988,10 +2176,20 @@ class WatershedDelineationDialog(QDialog):
             if run_time > 0 and os.path.getmtime(fpath) < (run_time - 30):
                 stale += 1
                 continue
+            _ex = self._find_loaded_layer(fpath)
+            if _ex is not None:
+                self._refresh_existing(_ex)
+                existing += 1
+                continue
             if ftype == "raster":
                 lyr = QgsRasterLayer(fpath, display)
             else:
                 lyr = QgsVectorLayer(fpath, display, "ogr")
+            if lyr.isValid() and ftype != "raster" and lyr.featureCount() == 0:
+                self.append_log(
+                    f"  {display}: file has 0 features - not loaded "
+                    f"(see the Log above for why).", "WARNING")
+                continue
             if lyr.isValid():
                 if dem_crs and dem_crs.isValid():
                     lyr.setCrs(dem_crs)
@@ -2003,13 +2201,17 @@ class WatershedDelineationDialog(QDialog):
             self.append_log(
                 f"  {stale} file(s) skipped — not produced in this run.", "WARNING")
         self.iface.mapCanvas().refresh()
+        _ex_txt = (f", {existing} already in the map (refreshed, not duplicated)"
+                   if existing else "")
         self.append_log(
-            f"Loaded {loaded} layer(s) ({skipped} unchecked).",
+            f"Loaded {loaded} layer(s) ({skipped} unchecked{_ex_txt}).",
             "SUCCESS")
         QMessageBox.information(
             self,
             "Layers Loaded",
-            f"{loaded} layer(s) added to QGIS map.\n({skipped} were unchecked.)")
+            f"{loaded} layer(s) added to QGIS map.\n({skipped} were unchecked"
+            + (f"; {existing} already in the map — refreshed, not duplicated"
+               if existing else "") + ".)")
 
     def _log(self, msg, level="INFO"):
         self.append_log(msg, level)

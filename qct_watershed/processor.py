@@ -172,7 +172,123 @@ class WatershedProcessor:
     #  PHASE 1  —  QThread-safe  (WBT subprocess only)
     # ═══════════════════════════════════════════════════════════════
 
+    ALLDEM_RASTER = "WBT_AllDEM_Subbasins.tif"
+
     def run_phase1(self, params: dict):
+        """
+        Steps 1-5 (engine specific), then optional Step 6: All-DEM subbasins.
+        Returns (ok, msg, streams_shp_path).
+        """
+        alldem = bool(params.get("alldem_subbasins", True))
+        self._phase1_total = self.PHASE1_STEPS + (1 if alldem else 0)
+        ok, msg, streams_shp = self._run_phase1_engine(params)
+        if ok and alldem and not self._cancelled():
+            if not self.build_alldem_subbasins(params):
+                self._log("All-DEM subbasins could not be created — Phase 1 "
+                          "streams are still usable.", "WARNING")
+        if self._cancelled():
+            return False, "Cancelled.", None
+        return ok, msg, streams_shp
+
+    def build_alldem_subbasins(self, params):
+        """
+        Phase 1 Step 6 — subbasins for the whole DEM (no outlet needed):
+          WBT_AllDEM_Subbasins.tif  (subbasin raster; Phase 2 reuses it)
+          WBT_AllDEM_Subbasins.shp  (area, longest flow path, slopes)
+        Same methods as before per engine: WBT Subbasins + LongestFlowpath,
+        TauDEM streamnet, GRASS stream-link subbasins; TauDEM and GRASS use
+        the D8 flow-distance longest flow path.
+        """
+        engine = params.get("engine", "wbt")
+        out = params["output_dir"]
+        filled_dem = os.path.join(out, "WBT_Filled_DEM.tif")
+        d8_pointer = os.path.join(out, "WBT_D8_Pointer.tif")
+        d8_accumu = os.path.join(out, "WBT_D8_FlowAccumu.tif")
+        streams_raster = os.path.join(out, "WBT_ExtractStreams.tif")
+        sb_raster = os.path.join(out, self.ALLDEM_RASTER)
+        lfp_shp = os.path.join(out, "_tmp_lfp_alldem.shp")
+        alldem_shp = os.path.join(out, "WBT_AllDEM_Subbasins.shp")
+        step = self.PHASE1_STEPS + 1
+        self._log(f"STEP {step}/{step} — All-DEM subbasins (whole DEM)", "STEP")
+        for f in (filled_dem, d8_pointer, d8_accumu, streams_raster):
+            if not os.path.exists(f):
+                self._log(f"  Missing {os.path.basename(f)} — skipped.", "WARNING")
+                return False
+        self._lfp_step_from, self._lfp_step_to = step - 0.7, step - 0.4
+        wbt = None
+        sub_ok = lfp_ok = False
+        try:
+            if engine == "wbt":
+                wbt = self._resolve_wbt(params.get("wbt_path"))
+                if wbt is None:
+                    return False
+                args = ["--run=Subbasins", f"--d8_pntr={d8_pointer}",
+                        f"--streams={streams_raster}", f"--output={sb_raster}"]
+                if params.get("esri_pointer"):
+                    args.append("--esri_pntr")
+                ok, msg = self._run_wbt(wbt, args)
+                sub_ok = ok and self._check_raster_has_data(sb_raster)
+                if sub_ok:
+                    ok, msg = self._run_wbt(wbt, [
+                        "--run=LongestFlowpath", f"--dem={filled_dem}",
+                        f"--basins={sb_raster}", f"--output={lfp_shp}"])
+                    lfp_ok = ok and os.path.exists(lfp_shp)
+            elif engine == "taudem":
+                taudem = self._resolve_taudem(params.get("taudem_path"))
+                if taudem is None:
+                    return False
+                ok, msg = self._run_taudem(taudem, "streamnet", [
+                    "-fel", filled_dem, "-p", d8_pointer,
+                    "-ad8", d8_accumu, "-src", streams_raster,
+                    "-ord", os.path.join(out, "_tmp_ord.tif"),
+                    "-tree", os.path.join(out, "_tmp_tree.dat"),
+                    "-coord", os.path.join(out, "_tmp_coord.dat"),
+                    "-net", os.path.join(out, "_tmp_net.shp"),
+                    "-w", sb_raster], params.get("mpiexec_path", ""))
+                sub_ok = ok and self._check_raster_has_data(sb_raster)
+                if not sub_ok:
+                    self._log(f"  streamnet warning: {msg}", "WARNING")
+                else:
+                    self._normalise_label_raster(sb_raster, "All-DEM subbasins")
+                    lfp_ok = self._lfp_flow_distance(
+                        d8_pointer, sb_raster, lfp_shp,
+                        scheme="taudem", id_field="BASIN")
+            else:  # GRASS
+                sub_ok = self._delineate_subbasins_from_streams(
+                    streams_raster, d8_accumu, d8_pointer, sb_raster,
+                    scheme="grass")
+                if sub_ok:
+                    lfp_ok = self._lfp_flow_distance(
+                        d8_pointer, sb_raster, lfp_shp,
+                        scheme="grass", id_field="BASIN")
+            if not sub_ok:
+                self._log("  All-DEM subbasin raster failed.", "WARNING")
+                return False
+            self._progress(step - 0.3)
+            if self._cancelled():
+                return False
+            ok3, msg3 = self._build_subbasins_info(
+                wbt=wbt, filled_dem=filled_dem, subbasins_raster=sb_raster,
+                lfp_shp_path=lfp_shp if lfp_ok else None,
+                output_shp=alldem_shp, output_dir=out, label="AllDEM")
+            self._delete_shapefile(lfp_shp)
+            if not ok3:
+                self._log(f"  WBT_AllDEM_Subbasins.shp warning: {msg3}", "WARNING")
+                return False
+            self._log("WBT_AllDEM_Subbasins.shp done.", "SUCCESS")
+            self._progress(step)
+            return True
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError,
+                MemoryError) as exc:
+            self._log(f"  All-DEM subbasins error: {exc}", "WARNING")
+            return False
+
+    def _phase1_subbasins(self, out):
+        """Phase 1 All-DEM subbasin raster if it exists (Phase 2 reuses it)."""
+        p = os.path.join(out, self.ALLDEM_RASTER)
+        return p if os.path.exists(p) and self._check_raster_has_data(p) else None
+
+    def _run_phase1_engine(self, params: dict):
         """Steps 1-5. Returns (ok, msg, streams_shp_path)."""
         engine = params.get("engine", "wbt")
         if engine == "grass":
@@ -319,12 +435,13 @@ class WatershedProcessor:
 
     def run_phase2_wbt(self, params: dict):
         """
-        Steps 6-11: WBT calls only.
-        If params['no_outlet'] is True, steps 6-10 are skipped and the entire
-        DEM is used to generate subbasins directly (no pour-point required).
+        Steps 6-11: WBT calls only (outlet required; All-DEM subbasins are
+        made in Phase 1).
         Returns (ok, msg, ctx) where ctx is passed to run_phase2_qgis().
         """
         engine = params.get("engine", "wbt")
+        self._lfp_step_from = self.PHASE1_STEPS + 5   # per-basin LFP -> steps 10-11
+        self._lfp_step_to = self.PHASE1_STEPS + 6
         if engine == "grass":
             return self.run_phase2_grass(params)
         if engine == "taudem":
@@ -336,7 +453,6 @@ class WatershedProcessor:
                 return False, "WhiteboxTools executable not found.", None
 
             out = params["output_dir"]
-            no_outlet = params.get("no_outlet", False)
             self._delete_phase2_outputs(out)
             filled_dem = os.path.join(out, "WBT_Filled_DEM.tif")
             d8_pointer = os.path.join(out, "WBT_D8_Pointer.tif")
@@ -350,59 +466,6 @@ class WatershedProcessor:
                         f"Phase 1 output '{n}' not found. Run Phase 1 first."), None
 
             step = self.PHASE1_STEPS
-
-            if no_outlet:
-                # ── NO OUTLET MODE ─────────────────────────────────────────
-                # Skip steps 6-10 (snap, watershed, unnest, LFP).
-                # Jump straight to Step 11 — full DEM subbasins.
-                self._log("Phase 2 running in NO-OUTLET mode — all subbasins across full DEM.", "INFO")
-                self._log("Steps 6-10 (snap/watershed/unnest/LFP) are skipped.", "INFO")
-                step += 5   # advance counter past skipped steps
-
-                # Step 11 — Subbasins full DEM
-                if self._cancelled():
-                    return False, "Cancelled.", None
-                step += 1
-                self._log("STEP 11/13 — Subbasins (full DEM)", "STEP")
-                subbasins_full = os.path.join(out, "_tmp_Subbasins_full.tif")
-                args = ["--run=Subbasins",
-                        f"--d8_pntr={d8_pointer}",
-                        f"--streams={streams_raster}",
-                        f"--output={subbasins_full}"]
-                if params.get("esri_pointer"):
-                    args.append("--esri_pntr")
-                ok, msg = self._run_wbt(wbt, args)
-                sub_ok = ok
-                if not ok:
-                    self._log(f"Subbasins warning: {msg}", "WARNING")
-                    subbasins_full = None
-
-                lfp_all_shp = None
-                if sub_ok and subbasins_full:
-                    self._log("  Computing LFP per subbasin (full DEM)…", "INFO")
-                    lfp_all_shp = os.path.join(out, "_tmp_lfp_alldem.shp")
-                    ok_la, msg_la = self._run_wbt(wbt, [
-                        "--run=LongestFlowpath",
-                        f"--dem={filled_dem}",
-                        f"--basins={subbasins_full}",
-                        f"--output={lfp_all_shp}"])
-                    if not ok_la:
-                        self._log("  LFP per subbasin warning.", "WARNING")
-                        lfp_all_shp = None
-                self._progress(step)
-
-                ctx = {
-                    "out": out,
-                    "filled_dem": filled_dem,
-                    "watershed_raster": None,       # no watershed in no-outlet mode
-                    "subbasins_full": subbasins_full,
-                    "lfp_ws_shp": None,
-                    "lfp_all_shp": lfp_all_shp,
-                    "sub_ok": sub_ok,
-                    "wbt": wbt,
-                    "no_outlet": True,
-                }
-                return True, "Phase 2 WBT complete (no-outlet mode).", ctx
 
             # ── NORMAL (with outlet) MODE ──────────────────────────────────
             outlet = params["outlet_path"]
@@ -495,20 +558,23 @@ class WatershedProcessor:
                 return False, "Cancelled.", None
             step += 1
             self._log("STEP 11/13 — Subbasins (full DEM) + per-subbasin LFP", "STEP")
-            subbasins_full = os.path.join(out, "_tmp_Subbasins_full.tif")
-            sub_ok = False
-
-            args = ["--run=Subbasins",
-                    f"--d8_pntr={d8_pointer}",
-                    f"--streams={streams_raster}",
-                    f"--output={subbasins_full}"]
-            if params.get("esri_pointer"):
-                args.append("--esri_pntr")
-            ok, msg = self._run_wbt(wbt, args)
-            sub_ok = ok
-            if not ok:
-                self._log(f"Subbasins warning: {msg}", "WARNING")
-                subbasins_full = None
+            subbasins_full = self._phase1_subbasins(out)
+            sub_ok = subbasins_full is not None
+            if sub_ok:
+                self._log("  Using All-DEM subbasins from Phase 1.", "INFO")
+            else:
+                subbasins_full = os.path.join(out, "_tmp_Subbasins_full.tif")
+                args = ["--run=Subbasins",
+                        f"--d8_pntr={d8_pointer}",
+                        f"--streams={streams_raster}",
+                        f"--output={subbasins_full}"]
+                if params.get("esri_pointer"):
+                    args.append("--esri_pntr")
+                ok, msg = self._run_wbt(wbt, args)
+                sub_ok = ok
+                if not ok:
+                    self._log(f"Subbasins warning: {msg}", "WARNING")
+                    subbasins_full = None
 
             lfp_ws_shp = None
             lfp_all_shp = None
@@ -554,24 +620,24 @@ class WatershedProcessor:
         """
         Steps 12-13: mask subbasin raster + build info shapefiles.
         Called on MAIN THREAD via QTimer.singleShot deferral in dialog.
-        In no_outlet mode, Step 12 (watershed masking) is skipped.
+        All-DEM subbasins are produced in Phase 1, not here.
         """
         if ctx is None:
             return False, "No WBT context."
+        # per-basin LFP progress inside steps 12-13 maps to 85-95 %
+        self._lfp_step_from, self._lfp_step_to = 11.8, 12.6
         try:
             out = ctx["out"]
             filled_dem = ctx["filled_dem"]
             watershed_raster = ctx.get("watershed_raster")
             subbasins_full = ctx.get("subbasins_full")
             lfp_ws_shp = ctx.get("lfp_ws_shp")
-            lfp_all_shp = ctx.get("lfp_all_shp")
             sub_ok = ctx.get("sub_ok", False)
             wbt = ctx["wbt"]
             no_outlet = ctx.get("no_outlet", False)
 
             subbasins_raster = os.path.join(out, "WBT_Subbasins.tif")
             subbasins_shp = os.path.join(out, "WBT_Subbasins_Info.shp")
-            alldem_shp = os.path.join(out, "WBT_AllDEM_Subbasins.shp")
 
             # Step 12 — Mask + WBT_Subbasins_Info.shp
             if no_outlet:
@@ -620,7 +686,14 @@ class WatershedProcessor:
                     if os.path.exists(d8_accumu_path):
                         self._log("  Computing per-subbasin LFP for Subbasins Info…",
                                   "INFO")
-                        if self._compute_lfp_per_subbasin(
+                        _d8_info = os.path.join(out, "WBT_D8_Pointer.tif")
+                        _eng = ctx.get("engine")
+                        if _eng in ("grass", "taudem") and \
+                                os.path.exists(_d8_info) and self._lfp_flow_distance(
+                                    _d8_info, subbasins_raster, _lfp_ws_per_sb,
+                                    scheme=_eng, id_field="BASIN"):
+                            _lfp_ws_for_info = _lfp_ws_per_sb
+                        elif self._compute_lfp_per_subbasin(
                                 d8_accumu_path, subbasins_raster, _lfp_ws_per_sb):
                             _lfp_ws_for_info = _lfp_ws_per_sb
                     ok2, msg2 = self._build_subbasins_info(
@@ -650,36 +723,16 @@ class WatershedProcessor:
                     else:
                         self._log(f"Watershed boundary enrichment warning: {msg_ws}", "WARNING")
 
-            # Step 13 — WBT_AllDEM_Subbasins.shp
-            self._log("STEP 13/13 — All-DEM Subbasins shapefile", "STEP")
-            alldem_src = None
-            if subbasins_full and os.path.exists(subbasins_full)                     and os.path.getsize(subbasins_full) > 1000:
-                alldem_src = subbasins_full
-            elif os.path.exists(subbasins_raster)                     and os.path.getsize(subbasins_raster) > 1000:
-                alldem_src = subbasins_raster
-            if alldem_src:
-                # Use best available LFP — lfp_all_shp preferred, else lfp_ws_shp
-                _lfp_for_alldem = lfp_all_shp or lfp_ws_shp
-                ok3, msg3 = self._build_subbasins_info(
-                    wbt=wbt,
-                    filled_dem=filled_dem,
-                    subbasins_raster=alldem_src,
-                    lfp_shp_path=_lfp_for_alldem,
-                    output_shp=alldem_shp,
-                    output_dir=out,
-                    label="AllDEM")
-                if ok3:
-                    self._log("WBT_AllDEM_Subbasins.shp done.", "SUCCESS")
-                else:
-                    self._log(f"WBT_AllDEM_Subbasins.shp warning: {msg3}", "WARNING")
-            else:
-                self._log("STEP 13/13 — Skipped (no subbasin raster).", "WARNING")
+            # Step 13 — All-DEM subbasins are now produced in Phase 1
+            self._log("STEP 13/13 — All-DEM subbasins: created in Phase 1 "
+                      "(option 'Create All-DEM subbasins').", "INFO")
             self._progress(13)
 
             # Cleanup temp rasters
             for tmp in [subbasins_full,
                         os.path.join(out, "_tmp_lfp_alldem.shp")]:
-                if tmp and os.path.exists(tmp):
+                if tmp and os.path.basename(tmp).startswith("_tmp_") \
+                        and os.path.exists(tmp):
                     try:
                         os.remove(tmp)
                     except OSError:
@@ -799,7 +852,7 @@ class WatershedProcessor:
                 lfp_lyr.ResetReading()
                 for lf in lfp_lyr:
                     bid = -1
-                    for c in ["BASIN", "basin", "VALUE", "value"]:
+                    for c in ["BASIN", "basin", "OUTLET_ID", "VALUE", "value"]:
                         if c.upper() in lfp_fnu:
                             fn = lfp_defn.GetFieldDefn(
                                 lfp_fnu.index(c.upper())).GetNameRef()
@@ -812,15 +865,11 @@ class WatershedProcessor:
                     raw_len = _fv(lf, ["LENGTH", "length"])
                     raw_up = _fv(lf, ["UP_ELEV", "up_elev"])
                     raw_dn = _fv(lf, ["DN_ELEV", "dn_elev"])
-                    raw_slp = _fv(lf, ["AVG_SLOPE", "avg_slope"])
-                    elevs = self._sample_dem_gdal(filled_dem, geom, 200)
-                    if elevs and len(elevs) >= 5:
-                        up_elv = max(elevs)
-                        dn_elv = min(elevs)
-                        # Length always measured from the geometry via the CRS (metres)
-                        lfp_len = gm.length_m(geom) if geom else raw_len
-                        avg_slp = ((up_elv - dn_elv) / lfp_len * 100.0) if lfp_len > 0 else -9999.0
-                        ea_slp = self._equal_area_slope(elevs, lfp_len)
+                    _m = self._lfp_metrics(filled_dem, geom, gm)
+                    if _m["LFP_UP"] > -9000:
+                        up_elv, dn_elv = _m["LFP_UP"], _m["LFP_DN"]
+                        lfp_len = _m["LFP_LEN"]
+                        avg_slp, ea_slp = _m["LFP_SLOPE"], _m["CH_SLP_EA"]
                     else:
                         up_elv = raw_up
                         dn_elv = raw_dn
@@ -886,7 +935,7 @@ class WatershedProcessor:
             # Find matching LFP entry
             # Try by VALUE field first, then fall back to first entry
             bid = -1
-            for c in ["VALUE", "value", "BASIN", "basin"]:
+            for c in ["VALUE", "value", "OUTLET_ID", "BASIN", "basin"]:
                 idx = ws_defn.GetFieldIndex(c)
                 if idx >= 0:
                     try:
@@ -1140,14 +1189,11 @@ class WatershedProcessor:
                     raw_up  = _fval(lf, ["UP_ELEV", "up_elev"])
                     raw_dn  = _fval(lf, ["DN_ELEV", "dn_elev"])
                     raw_slp = _fval(lf, ["AVG_SLOPE", "avg_slope"])
-                    elevs = self._sample_dem_gdal(filled_dem, geom, 150)
-                    if elevs and len(elevs) >= 5:
-                        up_elv  = max(elevs)
-                        dn_elv  = min(elevs)
-                        lfp_len = raw_len
-                        avg_slp = ((up_elv - dn_elv) / lfp_len * 100.0
-                                   if lfp_len > 0 else -9999.0)
-                        ea_slp  = self._equal_area_slope(elevs, lfp_len)
+                    _m = self._lfp_metrics(filled_dem, geom, gm)
+                    if _m["LFP_UP"] > -9000:
+                        up_elv, dn_elv = _m["LFP_UP"], _m["LFP_DN"]
+                        lfp_len = _m["LFP_LEN"]
+                        avg_slp, ea_slp = _m["LFP_SLOPE"], _m["CH_SLP_EA"]
                     else:
                         up_elv  = raw_up
                         dn_elv  = raw_dn
@@ -1621,7 +1667,6 @@ class WatershedProcessor:
                 return False, "TauDEM executables not found.", None
 
             out = params["output_dir"]
-            no_outlet = params.get("no_outlet", False)
             self._delete_phase2_outputs(out)
             self._log(f"TauDEM: {taudem or '(PATH)'}", "INFO")
 
@@ -1638,43 +1683,6 @@ class WatershedProcessor:
                         f"Phase 1 output '{n}' not found. Run Phase 1 first."), None
 
             step = self.PHASE1_STEPS
-
-            # ── NO OUTLET MODE ─────────────────────────────────────────────
-            if no_outlet:
-                self._log("TauDEM Phase 2: NO-OUTLET mode.", "INFO")
-                step += 6
-                self._log("STEP 11/13 (TauDEM) — streamnet (full DEM subbasins)", "STEP")
-                subbasins_full = os.path.join(out, "_tmp_Subbasins_full.tif")
-                net_shp   = os.path.join(out, "_tmp_net.shp")
-                tree_f    = os.path.join(out, "_tmp_tree.dat")
-                coord_f   = os.path.join(out, "_tmp_coord.dat")
-                ord_f     = os.path.join(out, "_tmp_ord.tif")
-                ok, msg = self._run_taudem(taudem, "streamnet", [
-                    "-fel", filled_dem, "-p", d8_pointer,
-                    "-ad8", d8_accumu, "-src", streams_raster,
-                    "-ord", ord_f, "-tree", tree_f,
-                    "-coord", coord_f, "-net", net_shp,
-                    "-w", subbasins_full], mpiexec_path)
-                sub_ok = ok and self._check_raster_has_data(subbasins_full)
-                if not sub_ok:
-                    self._log(f"  streamnet warning: {msg}", "WARNING")
-                    subbasins_full = None
-                self._progress(step)
-                _lfp_no_path = os.path.join(out, "_tmp_lfp_alldem.shp")
-                lfp_no_shp = None
-                if sub_ok and subbasins_full and os.path.exists(subbasins_full):
-                    if self._compute_lfp_per_subbasin(
-                            d8_accumu, subbasins_full, _lfp_no_path):
-                        lfp_no_shp = _lfp_no_path
-                ctx = {
-                    "out": out, "filled_dem": filled_dem,
-                    "watershed_raster": None,
-                    "subbasins_full": subbasins_full,
-                    "lfp_ws_shp": None, "lfp_all_shp": lfp_no_shp,
-                    "sub_ok": sub_ok, "wbt": None,
-                    "no_outlet": True, "engine": "taudem",
-                }
-                return True, "Phase 2 TauDEM complete (no-outlet).", ctx
 
             # ── WITH OUTLET ────────────────────────────────────────────────
             outlet = params["outlet_path"]
@@ -1710,6 +1718,7 @@ class WatershedProcessor:
                 "-gw", watershed_raster], mpiexec_path)
             if not ok or not os.path.exists(watershed_raster):
                 return False, f"gagewatershed failed: {msg}", None
+            self._normalise_label_raster(watershed_raster, "Watershed raster")
             self._progress(step)
 
             # Step 8 — vectorize watershed (GDAL)
@@ -1830,12 +1839,19 @@ class WatershedProcessor:
             if params.get("run_longest_flow", True):
                 if self._cancelled():
                     return False, "Cancelled.", None
-                self._log("STEP 10/13 (TauDEM) — Longest Flow Path", "STEP")
+                self._log("STEP 10/13 (TauDEM) — Longest Flow Path (D8 flow distance)",
+                          "STEP")
                 lfp_ws_path = os.path.join(out, "WBT_LongestFlowPath.shp")
-                all_coords = self._get_all_point_coords(outlet_snapped)
-                lfp_ok = self._compute_lfp_upstream_from_outlet(
-                    d8_accumu, streams_raster, all_coords, lfp_ws_path,
-                    watershed_raster=watershed_raster)
+                lfp_ok = (os.path.exists(watershed_shp) and self._lfp_to_outlets(
+                    d8_pointer, watershed_shp, lfp_ws_path,
+                    scheme="taudem", id_field="OUTLET_ID"))
+                if not lfp_ok:
+                    self._log("  Flow-distance LFP failed - accumulation trace.",
+                              "WARNING")
+                    all_coords = self._get_all_point_coords(outlet_snapped)
+                    lfp_ok = self._compute_lfp_upstream_from_outlet(
+                        d8_accumu, streams_raster, all_coords, lfp_ws_path,
+                        watershed_raster=watershed_raster)
                 lfp_ws_shp = lfp_ws_path if lfp_ok else None
             else:
                 self._log("STEP 10/13 — LFP skipped.", "INFO")
@@ -1861,39 +1877,56 @@ class WatershedProcessor:
                 "-coord", coord_f2, "-net", net_shp2,
                 "-w", subbasins_ws], mpiexec_path)
             sub_ok = ok_sub and self._check_raster_has_data(subbasins_ws)
+            if sub_ok:
+                self._normalise_label_raster(subbasins_ws, "Subbasins (watershed)")
             if not sub_ok:
                 self._log(f"  streamnet (ws) warning: {msg_sub}", "WARNING")
                 subbasins_ws = None
 
-            # Full-DEM subbasins (no outlet — for AllDEM_Subbasins output)
-            subbasins_full = os.path.join(out, "_tmp_Subbasins_full.tif")
+            # Full-DEM subbasins: reuse Phase 1 raster when available
+            subbasins_full = self._phase1_subbasins(out)
+            _reuse = subbasins_full is not None
+            if _reuse:
+                self._log("  Using All-DEM subbasins from Phase 1.", "INFO")
+                ok_full, msg_full = True, ""
+            subbasins_full = subbasins_full or os.path.join(
+                out, "_tmp_Subbasins_full.tif")
             net_shp3  = os.path.join(out, "_tmp_net3.shp")
             tree_f3   = os.path.join(out, "_tmp_tree3.dat")
             coord_f3  = os.path.join(out, "_tmp_coord3.dat")
             ord_f3    = os.path.join(out, "_tmp_ord3.tif")
-            ok_full, msg_full = self._run_taudem(taudem, "streamnet", [
-                "-fel", filled_dem, "-p", d8_pointer,
-                "-ad8", d8_accumu, "-src", streams_raster,
-                "-ord", ord_f3, "-tree", tree_f3,
-                "-coord", coord_f3, "-net", net_shp3,
-                "-w", subbasins_full], mpiexec_path)
+            if not _reuse:
+                ok_full, msg_full = self._run_taudem(taudem, "streamnet", [
+                    "-fel", filled_dem, "-p", d8_pointer,
+                    "-ad8", d8_accumu, "-src", streams_raster,
+                    "-ord", ord_f3, "-tree", tree_f3,
+                    "-coord", coord_f3, "-net", net_shp3,
+                    "-w", subbasins_full], mpiexec_path)
             if not (ok_full and self._check_raster_has_data(subbasins_full)):
                 self._log(f"  streamnet (full DEM) warning: {msg_full}", "WARNING")
                 subbasins_full = subbasins_ws  # fallback to watershed subbasins
+            elif not _reuse:
+                self._normalise_label_raster(subbasins_full, "Subbasins (full DEM)")
             self._progress(step)
 
             # Compute per-subbasin LFP (replicates WBT LongestFlowpath)
             lfp_all_shp = None
             _lfp_all_path = os.path.join(out, "_tmp_lfp_alldem.shp")
             if subbasins_full and os.path.exists(subbasins_full):
-                self._log("  Computing LFP per subbasin…", "INFO")
-                ok_lfp_all = self._compute_lfp_per_subbasin(
-                    d8_accumu, subbasins_full, _lfp_all_path)
+                self._log("  Computing LFP per subbasin (D8 flow distance)…", "INFO")
+                ok_lfp_all = (self._lfp_flow_distance(
+                    d8_pointer, subbasins_full, _lfp_all_path,
+                    scheme="taudem", id_field="BASIN")
+                    or self._compute_lfp_per_subbasin(
+                        d8_accumu, subbasins_full, _lfp_all_path))
                 if ok_lfp_all:
                     lfp_all_shp = _lfp_all_path
             if not lfp_all_shp and subbasins_ws and os.path.exists(subbasins_ws):
-                ok_lfp_ws = self._compute_lfp_per_subbasin(
-                    d8_accumu, subbasins_ws, _lfp_all_path)
+                ok_lfp_ws = (self._lfp_flow_distance(
+                    d8_pointer, subbasins_ws, _lfp_all_path,
+                    scheme="taudem", id_field="BASIN")
+                    or self._compute_lfp_per_subbasin(
+                        d8_accumu, subbasins_ws, _lfp_all_path))
                 if ok_lfp_ws:
                     lfp_all_shp = _lfp_all_path
 
@@ -1926,7 +1959,8 @@ class WatershedProcessor:
         """
         Phase 1 using GRASS tools (per OCWGIS tutorial):
         1. r.watershed → accumulation + drainage (raw, with negatives)
-        2. r.stream.extract → proper stream vector (not r.to.vect)
+        2. stream vector traced from the stream raster along the drainage
+           directions (fallbacks: accumulation trace, r.to.vect, GDAL)
         The drainage raster is saved RAW (with negatives) for r.water.outlet,
         and ABS for LFP computation.
         """
@@ -2007,65 +2041,68 @@ class WatershedProcessor:
                     "Stream raster not produced. "
                     "Threshold may be too high for this DEM extent."), None
 
-            # Try r.stream.extract (best — topological centerlines)
-            streams_gpkg = os.path.join(out, "_tmp_streams.gpkg")
+            # Stream vector from the GRASS stream raster + drainage directions.
+            # (r.stream.extract is not used: it re-runs the whole analysis, can
+            # flood QGIS with messages on dense networks and its result often
+            # did not match the stream raster.)
             streams_v_shp = streams_shp  # target shp
-
             ok2 = False
-            # Try several GRASS_OUTPUT_TYPE_PARAMETER values (varies by QGIS version)
-            for _otype in [0, 1, 2, 3, 4, 5]:
-                _ok, _msg = self._run_grass_tool(
-                    "grass7:r.stream.extract",
-                    {"elevation": filled_dem,
-                     "accumulation": d8_accumu,
-                     "threshold": threshold_int,
-                     "stream_vector": streams_gpkg,
-                     "GRASS_OUTPUT_TYPE_PARAMETER": _otype})
-                if _ok and os.path.exists(streams_gpkg) \
-                        and os.path.getsize(streams_gpkg) > 1000:
-                    ok2 = True
-                    self._log(f"  r.stream.extract OK (output_type={_otype})", "INFO")
-                    break
-
-            if ok2:
-                try:
-                    from osgeo import ogr as _ogr_v
-                    self._delete_shapefile(streams_v_shp)
-                    _src = _ogr_v.Open(streams_gpkg)
-                    if _src and _src.GetLayerCount() > 0:
-                        _drv = _ogr_v.GetDriverByName("ESRI Shapefile")
-                        _drv.CopyDataSource(_src, os.path.normpath(streams_v_shp))
-                        _src = None
-                        self._log("  Streams from r.stream.extract.", "SUCCESS")
-                        streams_shp = streams_v_shp
-                    else:
-                        ok2 = False
-                except Exception as _e:
-                    self._log(f"  gpkg→shp: {_e}", "WARNING")
-                    ok2 = False
 
             if not ok2:
-                # Fallback 1: r.to.vect type=line
-                self._log("  r.stream.extract failed — trying r.to.vect", "INFO")
+                # 1: trace the raster streams along the GRASS drainage
+                # directions (pure GDAL/numpy - does not depend on GRASS vectors)
+                self._log("  Tracing streams from the GRASS drainage raster.", "INFO")
+                d8_abs = os.path.join(out, "WBT_D8_Pointer.tif")
+                _tr = self._vectorize_streams_with_d8(
+                    streams_raster, d8_abs, streams_v_shp, scheme="grass")
+                if _tr and self._stream_vector_ok(streams_v_shp, dem,
+                                                  "D8-traced streams"):
+                    _cov = self._stream_coverage(streams_v_shp, streams_raster)
+                    self._log(f"  D8 trace covers {_cov*100:.0f}% of stream cells.",
+                              "INFO")
+                    if _cov >= 0.9:
+                        streams_shp = streams_v_shp
+                        ok2 = True
+
+            if not ok2:
+                # Fallback 2: trace along flow accumulation (no direction codes)
+                self._log("  Tracing streams from flow accumulation.", "INFO")
+                _ta = self._vectorize_streams_with_accum(
+                    streams_raster, d8_accumu, streams_v_shp)
+                if _ta and self._stream_vector_ok(streams_v_shp, dem,
+                                                  "Accumulation-traced streams"):
+                    _cov = self._stream_coverage(streams_v_shp, streams_raster)
+                    self._log(f"  Accumulation trace covers {_cov*100:.0f}% of "
+                              f"stream cells.", "INFO")
+                    if _cov >= 0.5:
+                        streams_shp = streams_v_shp
+                        ok2 = True
+
+            if not ok2:
+                # Fallback 3: r.to.vect type=line
+                self._log("  Trying r.to.vect.", "INFO")
                 _ok3, _msg3 = self._run_grass_tool(
                     "grass7:r.to.vect",
                     {"input": streams_raster,
                      "type": 0,
                      "output": streams_v_shp,
                      "GRASS_OUTPUT_TYPE_PARAMETER": 2})
-                if _ok3 and os.path.exists(streams_v_shp) \
-                        and os.path.getsize(streams_v_shp) > 100:
+                if _ok3 and self._stream_vector_ok(streams_v_shp, dem,
+                                                   "r.to.vect streams"):
                     streams_shp = streams_v_shp
+                    ok2 = True
                     self._log("  Streams from r.to.vect.", "INFO")
+
+            if not ok2:
+                # Fallback 4: polygon-boundary vectorization
+                self._log("  Trying GDAL polygon vectorization.", "INFO")
+                _gv = self._vectorize_streams_gdal(streams_raster, streams_v_shp)
+                if _gv and self._stream_vector_ok(streams_v_shp, dem,
+                                                  "GDAL streams"):
+                    streams_shp = streams_v_shp
+                    ok2 = True
                 else:
-                    # Fallback 2: GDAL D8-based vectorization (always works)
-                    self._log("  r.to.vect failed — GDAL vectorization", "INFO")
-                    d8_abs = os.path.join(out, "WBT_D8_Pointer.tif")
-                    streams_shp = self._vectorize_streams_with_d8(
-                        streams_raster, d8_abs, streams_v_shp)
-                    if not streams_shp:
-                        streams_shp = self._vectorize_streams_gdal(
-                            streams_raster, streams_v_shp)
+                    streams_shp = None
             self._progress(5)
 
             if streams_shp and os.path.exists(streams_shp):
@@ -2073,7 +2110,8 @@ class WatershedProcessor:
                     "Stream network ready — place outlet then run Phase 2.", "SUCCESS")
             else:
                 self._log(
-                    "Stream raster ready. Load WBT_ExtractStreams.tif instead.",
+                    "No stream vector could be created. Load WBT_ExtractStreams.tif "
+                    "(stream raster) instead, or lower the threshold.",
                     "WARNING")
                 streams_shp = None
 
@@ -2096,7 +2134,6 @@ class WatershedProcessor:
         self.cancel_requested = False
         try:
             out = params["output_dir"]
-            no_outlet = params.get("no_outlet", False)
             filled_dem     = os.path.join(out, "WBT_Filled_DEM.tif")
             d8_pointer     = os.path.join(out, "WBT_D8_Pointer.tif")
             streams_raster = os.path.join(out, "WBT_ExtractStreams.tif")
@@ -2116,53 +2153,6 @@ class WatershedProcessor:
 
             threshold     = self._resolve_threshold(params, filled_dem)
             threshold_int = max(1, int(threshold))
-
-            # ── No-outlet mode ───────────────────────────────────────────────
-            if no_outlet:
-                self._log("STEP 11 (GRASS) — Full-DEM subbasins (accumulation-based)",
-                          "STEP")
-                # Use existing Phase 1 outputs: stream raster + D8 accumulation
-                # Delineate subbasins by watershedding each stream cell headward
-                _streams_rst = os.path.join(out, "WBT_ExtractStreams.tif")
-                _accumu_rst  = os.path.join(out, "WBT_D8_FlowAccumu.tif")
-                _d8_ptr      = os.path.join(out, "WBT_D8_Pointer.tif")
-                sub_ok = False
-                if all(os.path.exists(f) for f in
-                       [_streams_rst, _accumu_rst, _d8_ptr]):
-                    sub_ok = self._delineate_subbasins_from_streams(
-                        _streams_rst, _accumu_rst, _d8_ptr, subbasins_full)
-                if not sub_ok:
-                    # Fallback: r.watershed basin (may produce few basins)
-                    self._log("  Fallback: r.watershed basin output", "INFO")
-                    ok, msg = self._run_grass_tool(
-                        "grass7:r.watershed",
-                        {"elevation": filled_dem,
-                         "threshold": threshold_int,
-                         "basin": subbasins_full,
-                         "accumulation": os.path.join(out, "_tmp_no_accum.tif"),
-                         "-s": True,
-                         "GRASS_OUTPUT_TYPE_PARAMETER": 5})
-                    sub_ok = self._check_raster_has_data(subbasins_full)
-                if not sub_ok:
-                    self._log("  Subbasins failed.", "WARNING")
-                    subbasins_full = None
-                # Per-subbasin LFP using accumulation raster
-                _lfp_no_path = os.path.join(out, "_tmp_lfp_alldem.shp")
-                _accumu_no   = os.path.join(out, "WBT_D8_FlowAccumu.tif")
-                lfp_no_shp   = None
-                if sub_ok and subbasins_full and os.path.exists(subbasins_full)                         and os.path.exists(_accumu_no):
-                    if self._compute_lfp_per_subbasin(
-                            _accumu_no, subbasins_full, _lfp_no_path):
-                        lfp_no_shp = _lfp_no_path
-                ctx = {
-                    "out": out, "filled_dem": filled_dem,
-                    "watershed_raster": None,
-                    "subbasins_full": subbasins_full,
-                    "lfp_ws_shp": None, "lfp_all_shp": lfp_no_shp,
-                    "sub_ok": sub_ok, "wbt": None,
-                    "no_outlet": True, "engine": "grass",
-                }
-                return True, "Phase 2 complete (no-outlet).", ctx
 
             # ── WITH OUTLET ──────────────────────────────────────────────────
             outlet = params["outlet_path"]
@@ -2376,12 +2366,20 @@ class WatershedProcessor:
             # Step 10: Watershed LFP via accumulation trace
             if self._cancelled():
                 return False, "Cancelled.", None
-            self._log("STEP 10 (GRASS) — Longest Flow Path (accumulation trace)",
+            self._log("STEP 10 (GRASS) — Longest Flow Path (D8 flow distance)",
                       "STEP")
             d8_accumu_g = os.path.join(out, "WBT_D8_FlowAccumu.tif")
+            _d8_lfp_g = os.path.join(out, "WBT_D8_Pointer.tif")
             lfp_ws_shp_g = None
-            if os.path.exists(d8_accumu_g):
-                _lfp_ws_path_g = os.path.join(out, "WBT_LongestFlowPath.shp")
+            _lfp_ws_path_g = os.path.join(out, "WBT_LongestFlowPath.shp")
+            if os.path.exists(_d8_lfp_g) and watershed_raster and \
+                    os.path.exists(watershed_raster) and self._lfp_flow_distance(
+                        _d8_lfp_g, watershed_raster, _lfp_ws_path_g,
+                        scheme="grass", id_field="OUTLET_ID"):
+                lfp_ws_shp_g = _lfp_ws_path_g
+                self._log("  Watershed LFP written.", "SUCCESS")
+            elif os.path.exists(d8_accumu_g):
+                self._log("  Flow-distance LFP failed - accumulation trace.", "WARNING")
                 all_coords_g   = self._get_all_point_coords(outlet_snapped)
                 if all_coords_g:
                     lfp_ok_g = self._compute_lfp_upstream_from_outlet(
@@ -2396,14 +2394,18 @@ class WatershedProcessor:
             if self._cancelled():
                 return False, "Cancelled.", None
             self._log("STEP 11/13 (GRASS) — subbasins (stream-based)", "STEP")
-            subbasins_full = os.path.join(out, "_tmp_Subbasins_full.tif")
+            _p1_sb = self._phase1_subbasins(out)
+            subbasins_full = _p1_sb or os.path.join(out, "_tmp_Subbasins_full.tif")
             _streams_g = os.path.join(out, "WBT_ExtractStreams.tif")
             _accumu_g  = os.path.join(out, "WBT_D8_FlowAccumu.tif")
             _d8ptr_g   = os.path.join(out, "WBT_D8_Pointer.tif")
-            sub_ok = False
-            if all(os.path.exists(f) for f in [_streams_g, _accumu_g, _d8ptr_g]):
+            sub_ok = _p1_sb is not None
+            if sub_ok:
+                self._log("  Using All-DEM subbasins from Phase 1.", "INFO")
+            elif all(os.path.exists(f) for f in [_streams_g, _accumu_g, _d8ptr_g]):
                 sub_ok = self._delineate_subbasins_from_streams(
-                    _streams_g, _accumu_g, _d8ptr_g, subbasins_full)
+                    _streams_g, _accumu_g, _d8ptr_g, subbasins_full,
+                    scheme="grass")
             if not sub_ok:
                 self._log("  Stream subbasins failed — r.watershed fallback", "WARNING")
                 _tmp_accum_sub = os.path.join(out, "_tmp_sub_accum2.tif")
@@ -2424,7 +2426,11 @@ class WatershedProcessor:
             _lfp_grass_path = os.path.join(out, "_tmp_lfp_alldem.shp")
             if sub_ok and subbasins_full and os.path.exists(subbasins_full)                     and os.path.exists(d8_accumu_grass):
                 self._log("  Computing LFP per subbasin (GRASS)…", "INFO")
-                if self._compute_lfp_per_subbasin(
+                if self._lfp_flow_distance(
+                        os.path.join(out, "WBT_D8_Pointer.tif"), subbasins_full,
+                        _lfp_grass_path, scheme="grass", id_field="BASIN"):
+                    lfp_grass_shp = _lfp_grass_path
+                elif self._compute_lfp_per_subbasin(
                         d8_accumu_grass, subbasins_full, _lfp_grass_path):
                     lfp_grass_shp = _lfp_grass_path
 
@@ -2839,10 +2845,193 @@ class WatershedProcessor:
             self._log(f"  threshold_raster error: {exc}", "WARNING")
             return False
 
-    def _vectorize_streams_with_d8(self, streams_raster, d8_raster, out_shp):
+    def _stream_coverage(self, shp_path, streams_raster):
+        """Fraction (0-1) of stream-raster cells that a line vertex falls in."""
+        try:
+            import numpy as np
+            from osgeo import gdal as _g, ogr as _o
+            ds = _g.Open(os.path.normpath(streams_raster))
+            arr = ds.GetRasterBand(1).ReadAsArray()
+            nd = ds.GetRasterBand(1).GetNoDataValue()
+            gt = ds.GetGeoTransform()
+            rows, cols = arr.shape
+            ds = None
+            mask = (arr > 0) & (arr != nd) if nd is not None else (arr > 0)
+            total = int(mask.sum())
+            if total == 0:
+                return 0.0
+            hit = np.zeros((rows, cols), dtype=bool)
+            vds = _o.Open(shp_path)
+            lyr = vds.GetLayer(0)
+            for f in lyr:
+                g = f.GetGeometryRef()
+                if g is None:
+                    continue
+                for i in range(g.GetPointCount()):
+                    x, y = g.GetX(i), g.GetY(i)
+                    c = int((x - gt[0]) // gt[1]); r = int((y - gt[3]) // gt[5])
+                    if 0 <= r < rows and 0 <= c < cols:
+                        hit[r, c] = True
+            vds = None
+            return float((hit & mask).sum()) / total
+        except (RuntimeError, OSError, AttributeError, TypeError, ValueError):
+            return 0.0
+
+    def _vectorize_streams_with_accum(self, streams_raster, accum_raster, out_shp):
+        """
+        Build stream centre-lines from flow ACCUMULATION only (no direction codes).
+        Along a D8 channel accumulation strictly increases downstream, so each
+        stream cell drains to the neighbouring stream cell with the smallest
+        accumulation that is still larger than its own.  Works for any engine.
+        """
+        try:
+            import numpy as np
+            from osgeo import gdal as _g, ogr as _o, osr as _s
+            sds = _g.Open(os.path.normpath(streams_raster))
+            gt, proj = sds.GetGeoTransform(), sds.GetProjection()
+            sarr = sds.GetRasterBand(1).ReadAsArray()
+            snd = sds.GetRasterBand(1).GetNoDataValue()
+            rows, cols = sarr.shape
+            sds = None
+            stream = (sarr > 0) & (sarr != snd) if snd is not None else (sarr > 0)
+            ads = _g.Open(os.path.normpath(accum_raster))
+            acc = np.abs(ads.GetRasterBand(1).ReadAsArray().astype(np.float64))
+            and_ = ads.GetRasterBand(1).GetNoDataValue()
+            ads = None
+            if and_ is not None:
+                acc[np.abs(acc - abs(and_)) < 1e-6] = 0.0
+            acc[~np.isfinite(acc)] = 0.0
+            n_cells = int(stream.sum())
+            self._log(f"  Stream cells: {n_cells} (accumulation trace)", "INFO")
+            if n_cells == 0:
+                return None
+
+            nbrs = [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)]
+            down = {}
+            inflow = {}
+            sr, sc = np.where(stream)
+            for r, c in zip(sr.tolist(), sc.tolist()):
+                a0 = acc[r, c]
+                best, bacc = None, None
+                for dr, dc in nbrs:
+                    rr, cc = r + dr, c + dc
+                    if 0 <= rr < rows and 0 <= cc < cols and stream[rr, cc]:
+                        a1 = acc[rr, cc]
+                        if a1 > a0 and (bacc is None or a1 < bacc):
+                            best, bacc = (rr, cc), a1
+                if best is not None:
+                    down[(r, c)] = best
+                    inflow[best] = inflow.get(best, 0) + 1
+
+            srs = _s.SpatialReference(); srs.ImportFromWkt(proj)
+            self._delete_shapefile(out_shp)
+            drv = _o.GetDriverByName("ESRI Shapefile")
+            vds = drv.CreateDataSource(os.path.normpath(out_shp))
+            lyr = vds.CreateLayer("streams", srs=srs, geom_type=_o.wkbLineString)
+            lyr.CreateField(_o.FieldDefn("ID", _o.OFTInteger))
+            visited = set()
+            fid = 1
+
+            def xy(rc):
+                return (gt[0] + (rc[1] + 0.5) * gt[1], gt[3] + (rc[0] + 0.5) * gt[5])
+
+            def trace(start):
+                nonlocal fid
+                if start in visited:
+                    return
+                path = [start]; visited.add(start); cur = start
+                while cur in down:
+                    nxt = down[cur]; path.append(nxt)
+                    if nxt in visited:
+                        break
+                    visited.add(nxt); cur = nxt
+                if len(path) >= 2:
+                    line = _o.Geometry(_o.wkbLineString)
+                    for rc in path:
+                        line.AddPoint(*xy(rc))
+                    f = _o.Feature(lyr.GetLayerDefn())
+                    f.SetGeometry(line); f.SetField("ID", fid)
+                    lyr.CreateFeature(f); fid += 1
+
+            cells = list(zip(sr.tolist(), sc.tolist()))
+            for rc in cells:                       # headwaters first
+                if rc not in inflow:
+                    trace(rc)
+            for rc in cells:                       # anything left (loops, isolated)
+                if rc not in visited:
+                    trace(rc)
+            vds.FlushCache(); vds = None
+            self._log(f"  Stream lines: {fid-1} segments (accumulation trace)", "INFO")
+            return out_shp if fid > 1 and os.path.exists(out_shp) else None
+        except (RuntimeError, OSError, AttributeError, TypeError, ValueError, MemoryError) as exc:
+            self._log(f"  _vectorize_streams_with_accum: {exc}", "WARNING")
+            return None
+
+    def _stream_vector_ok(self, shp_path, ref_raster=None, label="stream vector"):
+        """
+        True only if shp_path is a real line layer with >=1 feature whose
+        extent overlaps ref_raster (when given).  Logs what it found, so an
+        empty or misplaced result is never reported as success.
+        Also writes the raster CRS to the layer when the layer has none.
+        """
+        try:
+            from osgeo import ogr as _o, gdal as _g, osr as _s
+            if not shp_path or not os.path.isfile(shp_path):
+                self._log(f"  {label}: file not created.", "WARNING")
+                return False
+            ds = _o.Open(shp_path)
+            if ds is None or ds.GetLayerCount() == 0:
+                self._log(f"  {label}: cannot be opened.", "WARNING")
+                return False
+            lyr = ds.GetLayer(0)
+            n = lyr.GetFeatureCount()
+            ext = lyr.GetExtent() if n else None
+            has_srs = lyr.GetSpatialRef() is not None
+            ds = None
+            if n == 0:
+                self._log(f"  {label}: 0 features (empty).", "WARNING")
+                return False
+            self._log(f"  {label}: {n} feature(s).", "INFO")
+            if ref_raster and os.path.isfile(ref_raster):
+                rds = _g.Open(os.path.normpath(ref_raster))
+                if rds is not None:
+                    gt = rds.GetGeoTransform()
+                    x0, x1 = gt[0], gt[0] + gt[1] * rds.RasterXSize
+                    y1, y0 = gt[3], gt[3] + gt[5] * rds.RasterYSize
+                    wkt = rds.GetProjection()
+                    rds = None
+                    xmin, xmax, ymin, ymax = ext
+                    if xmax < min(x0, x1) or xmin > max(x0, x1) \
+                            or ymax < min(y0, y1) or ymin > max(y0, y1):
+                        self._log(f"  {label}: lies outside the DEM extent.",
+                                  "WARNING")
+                        return False
+                    if not has_srs and wkt:
+                        srs = _s.SpatialReference()
+                        srs.ImportFromWkt(wkt)
+                        try:
+                            esri = srs.ExportToWkt(["FORMAT=WKT1_ESRI"])
+                        except (TypeError, RuntimeError):
+                            srs.MorphToESRI()
+                            esri = srs.ExportToWkt()
+                        with open(os.path.splitext(shp_path)[0] + ".prj", "w") as fh:
+                            fh.write(esri)
+                        self._log(f"  {label}: CRS was missing - set from DEM.",
+                                  "INFO")
+            return True
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
+            self._log(f"  {label}: check failed ({exc}).", "WARNING")
+            return False
+
+    def _vectorize_streams_with_d8(self, streams_raster, d8_raster, out_shp,
+                                   scheme="auto"):
         """
         Vectorize stream raster to connected centerline shapefile using D8.
-        Auto-detects D8 encoding (WBT powers-of-2 or TauDEM/GRASS 1-8).
+        scheme: "auto" (WBT powers-of-2 or TauDEM 1-8), or "grass" — GRASS
+        r.watershed drainage, where |value| x 45 deg is the direction measured
+        counter-clockwise from East (1=NE, 2=N, 3=NW, 4=W, 5=SW, 6=S, 7=SE, 8=E).
+        GRASS codes 1,2,4,8 are also valid WBT codes, so auto-detection cannot
+        be trusted for GRASS data and must be told explicitly.
         Traces each stream from headwater to mouth, one polyline per branch.
         """
         try:
@@ -2877,7 +3066,13 @@ class WatershedProcessor:
             # Auto-detect D8 encoding from unique values
             vals = set(np.unique(d8_arr[stream & (d8_arr > 0)]).tolist())
             wbt_set = {1, 2, 4, 8, 16, 32, 64, 128}
-            if vals.issubset(wbt_set):
+            if scheme == "grass":
+                # (row, col) steps; rows grow southwards
+                d8_deltas = {
+                    1:(-1,1), 2:(-1,0), 3:(-1,-1), 4:(0,-1),
+                    5:(1,-1), 6:(1,0), 7:(1,1), 8:(0,1)}
+                enc = "GRASS (CCW from NE)"
+            elif vals.issubset(wbt_set):
                 # WBT: outflow, powers of 2
                 d8_deltas = {
                     1: (0,1), 2:(-1,1), 4:(-1,0), 8:(-1,-1),
@@ -2901,8 +3096,9 @@ class WatershedProcessor:
                 src_mask = (d8_arr == code) & stream
                 sr, sc = np.where(src_mask)
                 nr, nc = sr + dr, sc + dc
-                ok = ((nr >= 0) & (nr < rows) & (nc >= 0) & (nc < cols)
-                      & stream[nr, nc])
+                inside = (nr >= 0) & (nr < rows) & (nc >= 0) & (nc < cols)
+                sr, sc, nr, nc = sr[inside], sc[inside], nr[inside], nc[inside]
+                ok = stream[nr, nc]          # only index cells known to be in bounds
                 np.add.at(inflow, (nr[ok], nc[ok]), 1)
 
             srs = _osr.SpatialReference()
@@ -3319,133 +3515,93 @@ class WatershedProcessor:
             return False
 
     def _delineate_subbasins_from_streams(self, streams_raster, accum_raster,
-                                          d8_raster, out_raster):
+                                          d8_raster, out_raster, scheme="auto"):
         """
-        Delineate subbasins by assigning each non-stream cell to its nearest
-        downstream stream cell. Each unique stream cell order segment = one basin.
-        Uses D8 flow direction to trace each cell downstream until it hits a
-        stream cell, then labels the cell with that stream cell's basin ID.
-        Produces one subbasin per stream segment — matching WBT Subbasins output.
+        One subbasin per stream link (headwater/junction to next junction),
+        like WBT Subbasins.  Every cell is labelled with the link of the first
+        stream cell it drains to.  Fully vectorised (pointer jumping), so it
+        handles DEMs of tens of millions of cells in seconds rather than hours.
+        scheme: "auto" (WBT powers-of-2 / TauDEM 1-8) or "grass".
         """
         try:
             import numpy as np
             from osgeo import gdal as _gdal
 
-            # Load D8 pointer
-            d8_ds  = _gdal.Open(os.path.normpath(d8_raster))
-            acc_ds = _gdal.Open(os.path.normpath(accum_raster))
-            st_ds  = _gdal.Open(os.path.normpath(streams_raster))
-            if d8_ds is None or acc_ds is None or st_ds is None:
+            d8_ds = _gdal.Open(os.path.normpath(d8_raster))
+            st_ds = _gdal.Open(os.path.normpath(streams_raster))
+            if d8_ds is None or st_ds is None:
                 return False
-            gt   = acc_ds.GetGeoTransform()
-            proj = acc_ds.GetProjection()
+            gt   = st_ds.GetGeoTransform()
+            proj = st_ds.GetProjection()
             d8   = d8_ds.GetRasterBand(1).ReadAsArray().astype(np.int32)
             d8nd = d8_ds.GetRasterBand(1).GetNoDataValue()
-            acc  = acc_ds.GetRasterBand(1).ReadAsArray().astype(np.float64)
             st   = st_ds.GetRasterBand(1).ReadAsArray()
             stnd = st_ds.GetRasterBand(1).GetNoDataValue()
             rows, cols = d8.shape
-            d8_ds = acc_ds = st_ds = None
-
+            d8_ds = st_ds = None
+            if st.shape != d8.shape:
+                self._log("  Subbasins: stream and D8 rasters differ in size.", "WARNING")
+                return False
             if d8nd is not None:
                 d8[np.abs(d8.astype(np.float64) - d8nd) < 0.5] = 0
-            acc[acc < 0] = 0
+            d8 = np.abs(d8)
+            stream = ((st != stnd) & (st > 0)) if stnd is not None else (st > 0)
+            del st
+            n = rows * cols
+            stream_f = stream.ravel()
 
-            # Stream mask
-            if stnd is not None:
-                stream = (st != stnd) & (st > 0)
+            if scheme == "grass":
+                deltas = {1:(-1,1), 2:(-1,0), 3:(-1,-1), 4:(0,-1),
+                          5:(1,-1), 6:(1,0), 7:(1,1), 8:(0,1)}
             else:
-                stream = st > 0
+                vals = set(np.unique(d8[stream & (d8 > 0)]).tolist())
+                if vals.issubset({1, 2, 4, 8, 16, 32, 64, 128}):
+                    deltas = {1:(0,1), 2:(-1,1), 4:(-1,0), 8:(-1,-1),
+                              16:(0,-1), 32:(1,-1), 64:(1,0), 128:(1,1)}
+                else:
+                    deltas = {1:(0,1), 2:(-1,1), 3:(-1,0), 4:(-1,-1),
+                              5:(0,-1), 6:(1,-1), 7:(1,0), 8:(1,1)}
 
-            # Auto-detect D8 encoding
-            vals = set(np.unique(d8[d8 > 0]).tolist())
-            wbt_set = {1,2,4,8,16,32,64,128}
-            if vals.issubset(wbt_set):
-                d8_deltas = {1:(0,1),2:(-1,1),4:(-1,0),8:(-1,-1),
-                             16:(0,-1),32:(1,-1),64:(1,0),128:(1,1)}
-            else:
-                d8_deltas = {1:(0,1),2:(-1,1),3:(-1,0),4:(-1,-1),
-                             5:(0,-1),6:(1,-1),7:(1,0),8:(1,1)}
+            # receiver (downstream cell) for every cell; -1 = none / off grid
+            rec = np.full(n, -1, dtype=np.int64)
+            rr, cc = np.indices((rows, cols), dtype=np.int32)
+            for code, (dr, dc) in deltas.items():
+                m = d8 == code
+                tr, tc = rr[m] + dr, cc[m] + dc
+                ok = (tr >= 0) & (tr < rows) & (tc >= 0) & (tc < cols)
+                src = np.flatnonzero(m.ravel())[ok]
+                rec[src] = tr[ok].astype(np.int64) * cols + tc[ok]
+            del rr, cc, d8
 
-            # Label stream cells: each gets a unique ID based on accumulation rank
-            # Stream cells with inflow from other stream cells are junctions
-            # Label by sorting stream cells by accumulation (headwaters first)
-            stream_ids = np.zeros((rows, cols), dtype=np.int32)
-            str_r, str_c = np.where(stream)
-            str_acc = acc[str_r, str_c]
-            order = np.argsort(str_acc)  # headwaters first
+            # stream links: start at headwaters (0 inflows) and junctions (2+)
+            s_idx = np.flatnonzero(stream_f)
+            s_rec = rec[s_idx]
+            to_stream = s_rec >= 0
+            to_stream[to_stream] = stream_f[s_rec[to_stream]]
+            inflow = np.zeros(n, dtype=np.int32)
+            np.add.at(inflow, s_rec[to_stream], 1)
+            up = np.full(n, -1, dtype=np.int64)
+            up[s_rec[to_stream]] = s_idx[to_stream]   # unique where inflow == 1
+            starts = s_idx[inflow[s_idx] != 1]
+            label = np.zeros(n, dtype=np.int32)
+            label[starts] = np.arange(1, len(starts) + 1, dtype=np.int32)
+            self._log(f"  Subbasins: {len(s_idx)} stream cells, "
+                      f"{len(starts)} links", "INFO")
 
-            # Check inflow from stream
-            stream_inflow = np.zeros((rows, cols), dtype=np.int8)
-            for code, (dr, dc) in d8_deltas.items():
-                src_mask = (d8 == code) & stream
-                sr, sc = np.where(src_mask)
-                nr, nc = sr + dr, sc + dc
-                ok = ((nr >= 0) & (nr < rows) & (nc >= 0) & (nc < cols)
-                      & stream[nr, nc])
-                np.add.at(stream_inflow, (nr[ok], nc[ok]), 1)
+            # stream cells with one inflow inherit the label of their link start
+            self._resolve_labels(label, up, s_idx[inflow[s_idx] == 1])
+            # every other cell takes the label of the first stream cell downstream
+            self._resolve_labels(label, rec, np.flatnonzero(~stream_f))
 
-            # Each headwater or junction starts a new subbasin
-            bid = 1
-            for idx in order:
-                r, c = int(str_r[idx]), int(str_c[idx])
-                if stream_ids[r, c] == 0:
-                    stream_ids[r, c] = bid
-                    bid += 1
-
-            # For junction cells (inflow > 1): keep existing ID, downstream
-            # segment gets a new ID
-            # Propagate IDs downstream along stream
-            for idx in order:
-                r, c = int(str_r[idx]), int(str_c[idx])
-                code = int(d8[r, c])
-                if code not in d8_deltas:
-                    continue
-                dr, dc = d8_deltas[code]
-                nr, nc = r + dr, c + dc
-                if not (0 <= nr < rows and 0 <= nc < cols):
-                    continue
-                if stream[nr, nc] and stream_ids[nr, nc] == 0:
-                    stream_ids[nr, nc] = stream_ids[r, c]
-
-            # Now assign each non-stream cell to the stream cell it drains to
-            basins = stream_ids.copy()
-            # Process in order of decreasing accumulation (downstream first)
-            all_r, all_c = np.where(~stream & (acc > 0))
-            all_acc = acc[all_r, all_c]
-            all_order = np.argsort(-all_acc)  # downstream first
-
-            for idx in all_order:
-                r, c = int(all_r[idx]), int(all_c[idx])
-                # Trace downstream until we hit a stream or assigned cell
-                curr_r, curr_c = r, c
-                path = [(r, c)]
-                for _ in range(rows + cols):
-                    code = int(d8[curr_r, curr_c])
-                    if code not in d8_deltas:
-                        break
-                    dr, dc = d8_deltas[code]
-                    nr, nc = curr_r + dr, curr_c + dc
-                    if not (0 <= nr < rows and 0 <= nc < cols):
-                        break
-                    if stream_ids[nr, nc] > 0 or basins[nr, nc] > 0:
-                        target_id = stream_ids[nr, nc] or basins[nr, nc]
-                        for pr, pc in path:
-                            basins[pr, pc] = target_id
-                        break
-                    path.append((nr, nc))
-                    curr_r, curr_c = nr, nc
-
-            n_basins = len(np.unique(basins[basins > 0]))
-            self._log(f"  Subbasins: {n_basins} unique basins created", "INFO")
+            basins = label.reshape(rows, cols)
+            n_basins = int(len(np.unique(basins[basins > 0])))
+            self._log(f"  Subbasins: {n_basins} basins created", "INFO")
             if n_basins == 0:
                 return False
 
-            # Write output
             drv = _gdal.GetDriverByName("GTiff")
-            out_ds = drv.Create(os.path.normpath(out_raster),
-                                cols, rows, 1, _gdal.GDT_Int32,
-                                options=["COMPRESS=LZW"])
+            out_ds = drv.Create(os.path.normpath(out_raster), cols, rows, 1,
+                                _gdal.GDT_Int32, options=["COMPRESS=LZW"])
             out_ds.SetGeoTransform(gt)
             out_ds.SetProjection(proj)
             out_ds.GetRasterBand(1).SetNoDataValue(0)
@@ -3454,11 +3610,423 @@ class WatershedProcessor:
             out_ds = None
             return True
 
-        except Exception as exc:
+        except (RuntimeError, ValueError, TypeError, IndexError, MemoryError,
+                AttributeError, OSError) as exc:
             self._log(f"  _delineate_subbasins_from_streams error: {exc}", "WARNING")
             import traceback
             self._log(traceback.format_exc(), "INFO")
             return False
+
+    @staticmethod
+    def _resolve_labels(label, ptr, todo, max_iter=64):
+        """
+        For each index in `todo` (whose label is 0), follow `ptr` until a
+        labelled cell is reached and copy its label.  Pointer jumping halves
+        the remaining distance every pass: ~log2(path length) numpy passes.
+        """
+        todo = todo[label[todo] == 0]
+        nxt = ptr[todo].copy()
+        for _ in range(max_iter):
+            alive = nxt >= 0
+            todo, nxt = todo[alive], nxt[alive]
+            if todo.size == 0:
+                break
+            lab = label[nxt]
+            hit = lab > 0
+            label[todo[hit]] = lab[hit]
+            todo, nxt = todo[~hit], nxt[~hit]
+            if todo.size == 0:
+                break
+            # jump: point at whatever our target points at (cells already
+            # resolved are terminal, so continue through them only if unlabeled)
+            nxt = ptr[nxt]
+            # shortcut through cells resolved earlier on the same path
+            ptr[todo] = nxt
+
+    # TauDEM D8 codes: 1=E, then counter-clockwise to 8=SE  (row, col) steps
+    _TAUDEM_D8 = {1:(0,1), 2:(-1,1), 3:(-1,0), 4:(-1,-1),
+                  5:(0,-1), 6:(1,-1), 7:(1,0), 8:(1,1)}
+
+    def _normalise_label_raster(self, path, what="labels"):
+        """
+        TauDEM numbers watersheds from 0 (gage "id", streamnet WSNO), while the
+        rest of the plugin treats 0 as 'no basin'.  If a valid label <= 0 is
+        present, shift all labels so they start at 1 and make 0 the nodata
+        value.  Rasters that already use 1.. are left untouched.
+        """
+        try:
+            import numpy as np
+            from osgeo import gdal as _g
+            ds = _g.Open(os.path.normpath(path), _g.GA_Update)
+            if ds is None:
+                return False
+            band = ds.GetRasterBand(1)
+            nd = band.GetNoDataValue()
+            arr = band.ReadAsArray().astype(np.int64)
+            if nd is None:
+                ds = None
+                return False                 # cannot tell 0 from background
+            valid = arr != int(nd)
+            if not valid.any() or arr[valid].min() > 0:
+                ds = None
+                return False
+            shift = 1 - int(arr[valid].min())
+            out = np.where(valid, arr + shift, 0)
+            if band.DataType not in (_g.GDT_Int32, _g.GDT_UInt32, _g.GDT_Float64,
+                                     _g.GDT_Float32):
+                ds = None
+                tmp = os.path.normpath(path) + ".tmp.tif"
+                src = _g.Open(os.path.normpath(path))
+                o = _g.GetDriverByName("GTiff").Create(
+                    tmp, src.RasterXSize, src.RasterYSize, 1, _g.GDT_Int32)
+                o.SetGeoTransform(src.GetGeoTransform())
+                o.SetProjection(src.GetProjection())
+                src = None
+                o.GetRasterBand(1).SetNoDataValue(0)
+                o.GetRasterBand(1).WriteArray(out.astype(np.int32))
+                o = None
+                os.replace(tmp, os.path.normpath(path))
+            else:
+                band.SetNoDataValue(0)
+                band.WriteArray(out)
+                band.FlushCache()
+                ds = None
+            self._log(f"  {what}: TauDEM IDs start at {1 - shift}; "
+                      f"renumbered from 1 (ID + {shift}).", "INFO")
+            return True
+        except (RuntimeError, ValueError, TypeError, AttributeError, OSError,
+                MemoryError) as exc:
+            self._log(f"  {what}: label check skipped ({exc})", "WARNING")
+            return False
+
+    def _lfp_to_outlets(self, d8_raster, ws_shp, out_shp, scheme="auto",
+                        id_field="OUTLET_ID"):
+        """
+        Longest flow path of each watershed polygon in ws_shp (nested
+        watersheds included).  D8 flow distance D is computed once over all
+        watersheds; for one watershed the outlet is its cell with the smallest
+        D and the LFP starts at its cell with the largest D, so its length is
+        D[start] - D[outlet] and the path is the D8 route between them.
+        No outlet search or snapping is involved.
+        """
+        try:
+            import numpy as np
+            from osgeo import gdal as _g, ogr as _o, osr as _s
+            dds = _g.Open(os.path.normpath(d8_raster))
+            vds = _o.Open(os.path.normpath(ws_shp))
+            if dds is None or vds is None:
+                return False
+            gt, proj = dds.GetGeoTransform(), dds.GetProjection()
+            rows, cols = dds.RasterYSize, dds.RasterXSize
+            d8 = dds.GetRasterBand(1).ReadAsArray().astype(np.int32)
+            d8nd = dds.GetRasterBand(1).GetNoDataValue()
+            dds = None
+            if d8nd is not None:
+                d8[np.abs(d8.astype(np.float64) - d8nd) < 0.5] = 0
+            d8 = np.abs(d8)
+
+            # rasterise every watershed polygon to its own cell mask
+            lyr = vds.GetLayer(0)
+            fnames = [lyr.GetLayerDefn().GetFieldDefn(i).GetNameRef().upper()
+                      for i in range(lyr.GetLayerDefn().GetFieldCount())]
+            regions = []
+            mem = _g.GetDriverByName("MEM")
+            for k, feat in enumerate(lyr):
+                rid = None
+                for c in (id_field, "OUTLET_ID", "VALUE", "BASIN"):
+                    if c.upper() in fnames:
+                        try:
+                            rid = int(feat.GetField(fnames.index(c.upper())))
+                            break
+                        except (TypeError, ValueError):
+                            pass
+                if rid is None:
+                    rid = k + 1
+                g = feat.GetGeometryRef()
+                if g is None:
+                    continue
+                tmp_ds = _o.GetDriverByName("Memory").CreateDataSource("")
+                tl = tmp_ds.CreateLayer("p", srs=lyr.GetSpatialRef(),
+                                        geom_type=_o.wkbMultiPolygon)
+                f2 = _o.Feature(tl.GetLayerDefn()); f2.SetGeometry(g.Clone())
+                tl.CreateFeature(f2)
+                r = mem.Create("", cols, rows, 1, _g.GDT_Byte)
+                r.SetGeoTransform(gt); r.SetProjection(proj)
+                _g.RasterizeLayer(r, [1], tl, burn_values=[1])
+                m = r.GetRasterBand(1).ReadAsArray().astype(bool)
+                r = None; tmp_ds = None
+                if m.any():
+                    regions.append((rid, m))
+            vds = None
+            if not regions:
+                return False
+            union = np.zeros((rows, cols), dtype=bool)
+            for _, m in regions:
+                union |= m
+
+            cell_x, cell_y = _cell_size_m(gt, proj, rows)
+            diag = (cell_x ** 2 + cell_y ** 2) ** 0.5
+            if scheme == "taudem":
+                deltas = self._TAUDEM_D8
+            elif scheme == "grass":
+                deltas = {1:(-1,1), 2:(-1,0), 3:(-1,-1), 4:(0,-1),
+                          5:(1,-1), 6:(1,0), 7:(1,1), 8:(0,1)}
+            else:
+                deltas = {1:(0,1), 2:(-1,1), 4:(-1,0), 8:(-1,-1),
+                          16:(0,-1), 32:(1,-1), 64:(1,0), 128:(1,1)}
+
+            sel = np.flatnonzero(union.ravel())
+            d8s = d8.ravel()[sel]
+            r_s, c_s = np.divmod(sel, cols)
+            rec = np.full(sel.size, -1, dtype=np.int64)
+            step = np.zeros(sel.size, dtype=np.float64)
+            for code, (dr, dc) in deltas.items():
+                mm = d8s == code
+                tr, tc = r_s[mm] + dr, c_s[mm] + dc
+                ok = (tr >= 0) & (tr < rows) & (tc >= 0) & (tc < cols)
+                idx = np.flatnonzero(mm)[ok]
+                rec[idx] = tr[ok] * cols + tc[ok]
+                step[idx] = diag if (dr and dc) else (cell_y if dr else cell_x)
+            del d8, d8s, r_s, c_s
+            pos = np.full(rows * cols, -1, dtype=np.int64)
+            pos[sel] = np.arange(sel.size, dtype=np.int64)
+            inside = rec >= 0
+            inside[inside] = union.ravel()[rec[inside]]
+            nxt = np.where(inside, pos[np.where(inside, rec, 0)], -1)
+            del pos
+            dist = np.where(inside, step, 0.0)
+            down1 = nxt.copy()
+            for _ in range(64):
+                a = np.flatnonzero(nxt >= 0)
+                if a.size == 0:
+                    break
+                t = nxt[a]
+                dist[a] += dist[t]
+                nxt[a] = nxt[t]
+            del nxt
+
+            srs = _s.SpatialReference(); srs.ImportFromWkt(proj)
+            self._delete_shapefile(out_shp)
+            vout = _o.GetDriverByName("ESRI Shapefile").CreateDataSource(
+                os.path.normpath(out_shp))
+            ol = vout.CreateLayer("lfp", srs=srs, geom_type=_o.wkbLineString)
+            ol.CreateField(_o.FieldDefn(id_field, _o.OFTInteger))
+            ol.CreateField(_o.FieldDefn("LENGTH", _o.OFTReal))
+            ol.CreateField(_o.FieldDefn("LFP_CELLS", _o.OFTInteger))
+            n_w = 0
+            for rid, m in regions:
+                inm = np.flatnonzero(m.ravel()[sel])      # positions in sel
+                if inm.size < 2:
+                    continue
+                d_in = dist[inm]
+                start = int(inm[np.argmax(d_in)])
+                outlet = int(inm[np.argmin(d_in)])
+                path = [start]
+                cur = start
+                for _ in range(sel.size):
+                    if cur == outlet:
+                        break
+                    nx = int(down1[cur])
+                    if nx < 0:
+                        break
+                    path.append(nx); cur = nx
+                if cur != outlet or len(path) < 2:
+                    self._log(f"  LFP outlet {rid}: flow path does not reach the "
+                              f"watershed outlet - skipped.", "WARNING")
+                    continue
+                g = sel[np.asarray(path)]
+                pr, pc = np.divmod(g, cols)
+                line = _o.Geometry(_o.wkbLineString)
+                for rr, cc in zip(pr.tolist(), pc.tolist()):
+                    line.AddPoint(gt[0] + (cc + 0.5) * gt[1],
+                                  gt[3] + (rr + 0.5) * gt[5])
+                f = _o.Feature(ol.GetLayerDefn())
+                f.SetGeometry(line)
+                f.SetField(id_field, int(rid))
+                f.SetField("LENGTH", float(dist[start] - dist[outlet]))
+                f.SetField("LFP_CELLS", len(path))
+                ol.CreateFeature(f)
+                n_w += 1
+                self._log(f"  LFP outlet {rid}: {len(path)} cells, "
+                          f"{float(dist[start] - dist[outlet]):.1f} m", "INFO")
+            vout.FlushCache(); vout = None
+            return n_w > 0
+        except (RuntimeError, ValueError, TypeError, IndexError, MemoryError,
+                AttributeError, OSError) as exc:
+            self._log(f"  _lfp_to_outlets error: {exc}", "WARNING")
+            return False
+
+    def _lfp_flow_distance(self, d8_raster, label_raster, out_shp,
+                           scheme="auto", id_field="BASIN"):
+        """
+        Exact longest flow path for every region of `label_raster` (watershed
+        per outlet, or subbasins): the D8 flow length of every cell to the
+        point where its flow leaves the region is computed (pointer jumping),
+        the farthest cell is taken as the start, and the D8 path from it to the
+        region outlet is written.  Same definition as WBT LongestFlowpath.
+        Lengths are in metres for any CRS.
+        """
+        try:
+            import numpy as np
+            from osgeo import gdal as _g, ogr as _o, osr as _s
+            dds = _g.Open(os.path.normpath(d8_raster))
+            lds = _g.Open(os.path.normpath(label_raster))
+            if dds is None or lds is None:
+                return False
+            if (dds.RasterXSize, dds.RasterYSize) != (lds.RasterXSize, lds.RasterYSize):
+                self._log("  LFP: D8 and region rasters differ in size.", "WARNING")
+                return False
+            gt, proj = dds.GetGeoTransform(), dds.GetProjection()
+            rows, cols = dds.RasterYSize, dds.RasterXSize
+            d8 = dds.GetRasterBand(1).ReadAsArray().astype(np.int32)
+            d8nd = dds.GetRasterBand(1).GetNoDataValue()
+            lab = lds.GetRasterBand(1).ReadAsArray().astype(np.int32)
+            lnd = lds.GetRasterBand(1).GetNoDataValue()
+            dds = lds = None
+            if d8nd is not None:
+                d8[np.abs(d8.astype(np.float64) - d8nd) < 0.5] = 0
+            d8 = np.abs(d8)
+            if lnd is not None:
+                lab[np.abs(lab.astype(np.float64) - lnd) < 0.5] = 0
+            lab[lab < 0] = 0
+            cell_x, cell_y = _cell_size_m(gt, proj, rows)
+            diag = (cell_x ** 2 + cell_y ** 2) ** 0.5
+
+            if scheme == "grass":
+                deltas = {1:(-1,1), 2:(-1,0), 3:(-1,-1), 4:(0,-1),
+                          5:(1,-1), 6:(1,0), 7:(1,1), 8:(0,1)}
+            elif scheme == "taudem":
+                deltas = self._TAUDEM_D8
+            else:
+                vals = set(np.unique(d8[(lab > 0) & (d8 > 0)]).tolist())
+                if vals.issubset({1, 2, 4, 8, 16, 32, 64, 128}):
+                    deltas = {1:(0,1), 2:(-1,1), 4:(-1,0), 8:(-1,-1),
+                              16:(0,-1), 32:(1,-1), 64:(1,0), 128:(1,1)}
+                else:
+                    deltas = {1:(0,1), 2:(-1,1), 3:(-1,0), 4:(-1,-1),
+                              5:(0,-1), 6:(1,-1), 7:(1,0), 8:(1,1)}
+
+            labf = lab.ravel()
+            sel = np.flatnonzero(labf > 0)                 # cells in any region
+            if sel.size == 0:
+                return False
+            d8s = d8.ravel()[sel]
+            r_s, c_s = np.divmod(sel, cols)
+            rec = np.full(sel.size, -1, dtype=np.int64)    # receiver (global idx)
+            step = np.zeros(sel.size, dtype=np.float64)
+            for code, (dr, dc) in deltas.items():
+                m = d8s == code
+                tr, tc = r_s[m] + dr, c_s[m] + dc
+                ok = (tr >= 0) & (tr < rows) & (tc >= 0) & (tc < cols)
+                idx = np.flatnonzero(m)[ok]
+                rec[idx] = tr[ok] * cols + tc[ok]
+                step[idx] = diag if (dr and dc) else (cell_y if dr else cell_x)
+            del d8, d8s, r_s, c_s
+            pos = np.full(rows * cols, -1, dtype=np.int64)
+            pos[sel] = np.arange(sel.size, dtype=np.int64)
+            L = labf[sel]
+            inside = rec >= 0
+            inside[inside] = labf[rec[inside]] == L[inside]   # flow stays in region
+            nxt = np.where(inside, pos[np.where(inside, rec, 0)], -1)
+            del pos
+            dist = np.where(inside, step, 0.0)
+            down1 = nxt.copy()                              # one-step pointer (for tracing)
+            for _ in range(64):                             # pointer jumping
+                a = np.flatnonzero(nxt >= 0)
+                if a.size == 0:
+                    break
+                t = nxt[a]
+                dist[a] += dist[t]
+                nxt[a] = nxt[t]
+            del nxt
+
+            # farthest cell of each region
+            nlab = int(L.max())
+            best = np.full(nlab + 1, -1.0)
+            np.maximum.at(best, L, dist)
+            cand = np.flatnonzero(dist >= best[L] - 1e-9)
+            ids, first = np.unique(L[cand], return_index=True)
+            starts = cand[first]
+
+            srs = _s.SpatialReference(); srs.ImportFromWkt(proj)
+            self._delete_shapefile(out_shp)
+            drv = _o.GetDriverByName("ESRI Shapefile")
+            vds = drv.CreateDataSource(os.path.normpath(out_shp))
+            lyr = vds.CreateLayer("lfp", srs=srs, geom_type=_o.wkbLineString)
+            lyr.CreateField(_o.FieldDefn(id_field, _o.OFTInteger))
+            lyr.CreateField(_o.FieldDefn("LENGTH", _o.OFTReal))
+            lyr.CreateField(_o.FieldDefn("LFP_CELLS", _o.OFTInteger))
+            n_w = 0
+            for k, (rid, st0) in enumerate(zip(ids.tolist(), starts.tolist())):
+                if k % 50 == 0 and self._cancelled():
+                    break
+                path = [st0]
+                cur = st0
+                for _ in range(sel.size):
+                    nx = down1[cur]
+                    if nx < 0:
+                        break
+                    path.append(int(nx)); cur = int(nx)
+                path_len = float(dist[st0])
+                if len(path) < 2:
+                    # every cell drains straight out of this small basin: the
+                    # flow path is the single step from the cell to its receiver
+                    if rec[st0] < 0:
+                        continue
+                    g = np.asarray([sel[st0], rec[st0]], dtype=np.int64)
+                    path_len = float(step[st0])
+                    path = [st0, st0]
+                else:
+                    g = sel[np.asarray(path)]
+                pr, pc = np.divmod(g, cols)
+                line = _o.Geometry(_o.wkbLineString)
+                for rr, cc in zip(pr.tolist(), pc.tolist()):
+                    line.AddPoint(gt[0] + (cc + 0.5) * gt[1], gt[3] + (rr + 0.5) * gt[5])
+                f = _o.Feature(lyr.GetLayerDefn())
+                f.SetGeometry(line)
+                f.SetField(id_field, int(rid))
+                f.SetField("LENGTH", path_len)
+                f.SetField("LFP_CELLS", len(path))
+                lyr.CreateFeature(f)
+                n_w += 1
+            vds.FlushCache(); vds = None
+            self._log(f"  LFP (flow distance): {n_w} path(s)"
+                      + (f", longest {float(dist.max()):.1f} m" if n_w else ""), "INFO")
+            return n_w > 0
+        except (RuntimeError, ValueError, TypeError, IndexError, MemoryError,
+                AttributeError, OSError) as exc:
+            self._log(f"  _lfp_flow_distance error: {exc}", "WARNING")
+            return False
+
+    @staticmethod
+    def _label_bboxes(lab, ids=None):
+        """{label: (r0, r1, c0, c1)} half-open bounding boxes of each label."""
+        import numpy as np
+        out = {}
+        try:
+            from scipy import ndimage as _nd
+            sl = _nd.find_objects(np.where(lab > 0, lab, 0).astype(np.int32))
+            for i, s in enumerate(sl):
+                if s is not None:
+                    out[i + 1] = (s[0].start, s[0].stop, s[1].start, s[1].stop)
+            return out
+        except (ImportError, ValueError, RuntimeError, MemoryError):
+            pass
+        # numpy fallback: one pass over rows, one over columns
+        rows_any = {}
+        for r in range(lab.shape[0]):
+            for v in np.unique(lab[r]):
+                if v > 0:
+                    lo = rows_any.get(int(v))
+                    rows_any[int(v)] = (r if lo is None else lo[0], r + 1)
+        for c in range(lab.shape[1]):
+            for v in np.unique(lab[:, c]):
+                v = int(v)
+                if v > 0 and v in rows_any:
+                    r0, r1 = rows_any[v][:2]
+                    prev = out.get(v)
+                    out[v] = (r0, r1, c if prev is None else prev[2], c + 1)
+        return out
 
     def _compute_lfp_per_subbasin(self, accum_raster, subbasins_raster,
                                    out_shp):
@@ -3526,36 +4094,53 @@ class WatershedProcessor:
             lyr.CreateField(_ogr.FieldDefn("LENGTH",    _ogr.OFTReal))
             lyr.CreateField(_ogr.FieldDefn("LFP_CELLS", _ogr.OFTInteger))
 
+            # Bounding box of every basin, found once, so each basin is
+            # processed on a small crop instead of the whole DEM.
+            bboxes = self._label_bboxes(sb_arr, basin_ids)
             n_written = 0
-            for bid in basin_ids:
-                basin_mask = sb_arr == bid
-                basin_acc  = np.where(basin_mask, acc, 0.0)
+            n_total = len(basin_ids)
+            for i_b, bid in enumerate(basin_ids):
+                if i_b % 25 == 0:
+                    self._progress_between(
+                        getattr(self, "_lfp_step_from", self.PHASE1_STEPS + 5),
+                        getattr(self, "_lfp_step_to", self.PHASE1_STEPS + 6),
+                        i_b / float(n_total))
+                    if self._cancelled():
+                        break
+                bb = bboxes.get(bid)
+                if bb is None:
+                    continue
+                r0, r1, c0, c1 = bb
+                basin_mask = sb_arr[r0:r1, c0:c1] == bid
+                acc_c      = acc[r0:r1, c0:c1]
+                basin_acc  = np.where(basin_mask, acc_c, 0.0)
+                crows, ccols = basin_mask.shape
 
                 if basin_acc.max() == 0:
                     continue
 
                 # Outlet = cell with MAX accumulation in this basin
                 flat_idx = np.argmax(basin_acc)
-                outlet_r, outlet_c = np.unravel_index(flat_idx, acc.shape)
+                outlet_r, outlet_c = np.unravel_index(flat_idx, basin_acc.shape)
 
-                # Trace upstream within this basin
+                # Trace upstream within this basin (crop coordinates)
                 trace = [(int(outlet_r), int(outlet_c))]
                 r, c = int(outlet_r), int(outlet_c)
                 visited = {(r, c)}
                 total_len = 0.0
 
                 for _ in range(int(basin_mask.sum()) + 10):
-                    cur_acc = float(acc[r, c])
+                    cur_acc = float(acc_c[r, c])
                     candidates = []
                     for dr, dc in adj8:
                         nr, nc = r+dr, c+dc
-                        if not (0 <= nr < rows and 0 <= nc < cols):
+                        if not (0 <= nr < crows and 0 <= nc < ccols):
                             continue
                         if (nr, nc) in visited:
                             continue
                         if not basin_mask[nr, nc]:
                             continue
-                        nb_acc = float(acc[nr, nc])
+                        nb_acc = float(acc_c[nr, nc])
                         if 0 < nb_acc < cur_acc:
                             candidates.append((nb_acc, nr, nc))
                     if not candidates:
@@ -3576,7 +4161,7 @@ class WatershedProcessor:
                 trace.reverse()  # headwater → outlet
                 line = _ogr.Geometry(_ogr.wkbLineString)
                 for rr, cc in trace:
-                    line.AddPoint(*rc_to_xy(rr, cc))
+                    line.AddPoint(*rc_to_xy(rr + r0, cc + c0))
                 feat = _ogr.Feature(lyr.GetLayerDefn())
                 feat.SetGeometry(line)
                 feat.SetField("BASIN",     bid)
@@ -3638,7 +4223,6 @@ class WatershedProcessor:
                     ws_ds = _gdal.Open(os.path.normpath(watershed_raster))
                     if ws_ds:
                         _arr = ws_ds.GetRasterBand(1).ReadAsArray()
-                        _nd  = ws_ds.GetRasterBand(1).GetNoDataValue()
                         ws_ds = None
                         if _arr.shape == acc.shape:
                             ws_arr = _arr
@@ -4498,13 +5082,15 @@ class WatershedProcessor:
         "WBT_Filled_DEM.tif", "WBT_D8_Pointer.tif", "WBT_D8_FlowAccumu.tif",
         "WBT_ExtractStreams.tif", "WBT_ExtractStreams_vector.shp",
         "_tmp_D8_Pointer_raw.tif",
+        "WBT_AllDEM_Subbasins.tif", "WBT_AllDEM_Subbasins.shp",
+        "_tmp_lfp_alldem.shp",
     ]
     _PHASE2_FILES = [
         "outlet_snapped.shp", "WBT_Watershed.tif", "WBT_Watershed_Boundary.shp",
         "WBT_UnnestBasins.tif", "WBT_LongestFlowPath.shp",
         "WBT_Subbasins.tif", "_tmp_Subbasins_full.tif",
-        "WBT_Subbasins_Info.shp", "WBT_AllDEM_Subbasins.shp",
-        "_tmp_lfp_alldem.shp", "_tmp_lfp_len.tif",
+        "WBT_Subbasins_Info.shp",
+        "_tmp_lfp_len.tif",
     ]
 
     def _delete_phase1_outputs(self, out_dir):
@@ -4570,27 +5156,82 @@ class WatershedProcessor:
                 elif algorithm.startswith("grass:"):
                     algorithm = prefix + algorithm[len("grass:"):]
 
+            import re as _re
+            _progress_re = _re.compile(r"^[\s\d.%]*$|^\s*\d+%|^\(\w{3} \w{3}")
+
             class _Feedback(QgsProcessingFeedback):
-                def __init__(self, log_fn):
+                """
+                GRASS can print hundreds of thousands of lines on dense stream
+                networks.  Sending each one to the Log tab floods the QGIS
+                main thread (freeze, then crash), so only the first lines are
+                shown, repeats are collapsed and progress counters dropped.
+                """
+                MAX_INFO, MAX_WARN = 25, 15
+
+                def __init__(self, log_fn, cancelled_fn):
                     super().__init__()
                     self._lf = log_fn
+                    self._cancelled = cancelled_fn
+                    self.n_info = self.n_warn = self.hidden = 0
+                    self._seen = set()
+
+                def _check_cancel(self):
+                    if self._cancelled():
+                        self.cancel()
+
+                def _emit(self, text, level, kind):
+                    self._check_cancel()
+                    text = (text or "").strip()
+                    if not text or _progress_re.match(text):
+                        return
+                    key = text[:60]
+                    if key in self._seen:
+                        self.hidden += 1
+                        return
+                    if kind == "info":
+                        if self.n_info >= self.MAX_INFO:
+                            self.hidden += 1
+                            return
+                        self.n_info += 1
+                    else:
+                        if self.n_warn >= self.MAX_WARN:
+                            self.hidden += 1
+                            return
+                        self.n_warn += 1
+                    self._seen.add(key)
+                    self._lf(f"  GRASS: {text[:300]}", level)
 
                 def pushInfo(self, info):
-                    if info.strip():
-                        self._lf(f"  GRASS: {info}", "INFO")
+                    self._emit(info, "INFO", "info")
+
+                def pushConsoleInfo(self, info):
+                    self._check_cancel()     # console chatter: never shown
+
+                def pushCommandInfo(self, info):
+                    self._check_cancel()
+
+                def pushDebugInfo(self, info):
+                    self._check_cancel()
 
                 def reportError(self, error, fatal=False):
                     if "SetColorTable" in error or "SetRasterColorTable" in error:
                         return
-                    if error.strip():
-                        self._lf(f"  GRASS ERR: {error}", "WARNING")
+                    self._emit(error, "WARNING", "warn")
+
+                def pushWarning(self, warning):
+                    self._emit(warning, "WARNING", "warn")
 
                 def setProgressText(self, text):
-                    pass
+                    self._check_cancel()
 
-            feedback = _Feedback(self._log)
+            feedback = _Feedback(self._log, self._cancelled)
             self._log(f"  alg: {algorithm}", "INFO")
             processing.run(algorithm, parameters, feedback=feedback)
+            if feedback.hidden:
+                self._log(f"  GRASS: {feedback.hidden} further message(s) not shown.",
+                          "INFO")
+            if feedback.isCanceled():
+                return False, "Cancelled."
             self._log("  \u2192 Done.", "SUCCESS")
             return True, "OK"
         except Exception as exc:
@@ -4874,6 +5515,80 @@ class WatershedProcessor:
         except (RuntimeError, AttributeError, OSError):
             return None
 
+    def _lfp_metrics(self, dem_path, geom, gm):
+        """
+        Length, end elevations and slopes of one flow path from the full DEM
+        profile along it (every vertex, not a sample):
+          LFP_LEN   - path length (m, any CRS)
+          LFP_UP    - elevation at the upstream end
+          LFP_DN    - elevation at the outlet end
+          LFP_SLOPE - (UP - DN) / LEN * 100
+          CH_SLP_EA - equal-area slope %: the straight line through the outlet
+                      with the same area beneath it as the profile, 2A / L^2
+        The path is oriented so the higher end is upstream.
+        """
+        out = dict(LFP_LEN=-9999.0, LFP_UP=-9999.0, LFP_DN=-9999.0,
+                   LFP_SLOPE=-9999.0, CH_SLP_EA=-9999.0)
+        if geom is None:
+            return out
+        try:
+            import numpy as np
+            from osgeo import gdal as _g
+            pts = []
+            if geom.GetGeometryCount() > 0:
+                for i in range(geom.GetGeometryCount()):
+                    sub = geom.GetGeometryRef(i)
+                    pts += [(sub.GetX(j), sub.GetY(j)) for j in range(sub.GetPointCount())]
+            else:
+                pts = [(geom.GetX(j), geom.GetY(j)) for j in range(geom.GetPointCount())]
+            length = gm.length_m(geom)
+            out["LFP_LEN"] = length
+            if len(pts) < 2 or length <= 0:
+                return out
+            xy = np.asarray(pts, dtype=np.float64)
+            seg = np.hypot(np.diff(xy[:, 0]), np.diff(xy[:, 1]))
+            chain = np.concatenate([[0.0], np.cumsum(seg)])
+            if chain[-1] > 0:
+                chain *= length / chain[-1]           # map units -> metres
+            ds = _g.Open(os.path.normpath(dem_path))
+            if ds is None:
+                return out
+            gt = ds.GetGeoTransform()
+            band = ds.GetRasterBand(1)
+            nd = band.GetNoDataValue()
+            col = np.floor((xy[:, 0] - gt[0]) / gt[1]).astype(np.int64)
+            row = np.floor((xy[:, 1] - gt[3]) / gt[5]).astype(np.int64)
+            ok = (col >= 0) & (col < ds.RasterXSize) & (row >= 0) & (row < ds.RasterYSize)
+            z = np.full(len(pts), np.nan)
+            if ok.any():
+                c0, c1 = int(col[ok].min()), int(col[ok].max()) + 1
+                r0, r1 = int(row[ok].min()), int(row[ok].max()) + 1
+                win = band.ReadAsArray(c0, r0, c1 - c0, r1 - r0)
+                z[ok] = win[row[ok] - r0, col[ok] - c0].astype(np.float64)
+                if nd is not None:
+                    z[np.abs(z - nd) < 1e-6] = np.nan
+            ds = None
+            good = np.isfinite(z)
+            if good.sum() < 2:
+                return out
+            chain, z = chain[good], z[good]
+            if z[0] < z[-1]:                          # make index 0 the upstream end
+                z = z[::-1]
+                chain = chain[-1] - chain[::-1]
+            up, dn = float(z[0]), float(z[-1])
+            L = float(chain[-1] - chain[0]) or length
+            out["LFP_UP"], out["LFP_DN"] = up, dn
+            out["LFP_SLOPE"] = (up - dn) / length * 100.0
+            # area between profile and the outlet level, measured from the outlet
+            x = chain[-1] - chain                      # distance upstream of outlet
+            h = z - dn
+            area = float(np.sum((h[1:] + h[:-1]) * 0.5 * np.abs(np.diff(x))))
+            out["CH_SLP_EA"] = 2.0 * area / (L * L) * 100.0
+            return out
+        except (RuntimeError, ValueError, TypeError, AttributeError, OSError) as exc:
+            self._log(f"  LFP profile: {exc}", "WARNING")
+            return out
+
     def _equal_area_slope(self, elevations, length_m):
         if len(elevations) < 5 or length_m <= 0:
             return -9999.0
@@ -4895,9 +5610,22 @@ class WatershedProcessor:
             self.log_callback(message, level)
 
     def _progress(self, step):
-        pct = int(step / self.TOTAL_STEPS * 100)
+        """Report progress for `step` (1-13) as 0-100 of the ACTIVE phase."""
+        phase = getattr(self, "_active_phase", None)
+        if phase == 1:
+            pct = step / float(getattr(self, "_phase1_total", self.PHASE1_STEPS)) * 100.0
+        elif phase == 2:
+            pct = ((step - self.PHASE1_STEPS)
+                   / float(self.TOTAL_STEPS - self.PHASE1_STEPS) * 100.0)
+        else:
+            pct = step / float(self.TOTAL_STEPS) * 100.0
         if self.progress_callback:
-            self.progress_callback(min(pct, 99))
+            self.progress_callback(int(max(0, min(pct, 99))))
+
+    def _progress_between(self, step_from, step_to, frac):
+        """Progress part-way (frac 0-1) between two steps, for long loops."""
+        frac = max(0.0, min(1.0, float(frac)))
+        self._progress(step_from + (step_to - step_from) * frac)
 
     def _cancelled(self):
         return getattr(self, "cancel_requested", False)
