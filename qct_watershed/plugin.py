@@ -22,7 +22,7 @@ class QCTWatershedPlugin:
         self.action = None
 
     def initGui(self):
-        icon_path = os.path.join(self.plugin_dir, 'icons', 'watershed.png')
+        icon_path = os.path.join(self.plugin_dir, 'icon.png')
         icon = (QIcon(icon_path) if os.path.exists(icon_path)
                 else QgsApplication.getThemeIcon('/mActionRunModel.svg'))
         self.action = QAction(icon, "Watershed Delineation", self.iface.mainWindow())

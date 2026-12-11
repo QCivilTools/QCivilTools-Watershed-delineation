@@ -211,6 +211,14 @@ Measurements never assume that map units are metres. They are derived from the d
 
 ---
 
+## About tab
+
+The last tab, **About**, introduces the QCivilTools suite and lists every QCivilTools tool with the version you have and the newest one available.
+
+- **Install / Update / Update all:** you are always asked first. The tool is downloaded over HTTPS from its QCivilTools page on GitHub, checked, and swapped in. The copy it replaces is kept in the `qct_plugin_backups` folder next to your QGIS plugins folder, and is put back if the new version fails to start.
+- **Include test versions:** also shows newer versions that are still being checked (marked "(test)"). Your choice is remembered for all QCivilTools tools.
+- Updating this tool or the Plugin Manager takes effect after restarting QGIS. The tab never installs Python packages.
+
 ## Requirements
 
 | Dependency | Version |
@@ -226,20 +234,27 @@ Measurements never assume that map units are metres. They are derived from the d
 
 ## Changelog
 
-**1.3.0**
-- Approved release of test build 1.2.3 — includes all changes in 1.2.1 to 1.2.3 below.
+**1.3.1** (test version)
+- **WhiteboxTools – watershed boundaries:** now built with GDAL. WhiteboxTools stored a basin part that touches the rest only at a corner as a "hole" outside the polygon, giving a wrong area (negative in 1.0.0). Each outlet's watershed is now one valid, possibly multi-part, polygon with the correct area.
+- **CRS files:** output shapefiles without a `.prj` (WhiteboxTools never writes one for the stream vector) get the DEM's CRS, so QGIS and other programs know where they are.
+- **Field width:** the longest flow path `LENGTH` and `AVG_SLOPE` fields are widened before values in metres and percent are written, so GDAL no longer warns that values do not fit.
+- **New icon:** the standard QCivilTools logo with **WSD**.
+- **About tab:** see, install and update all QCivilTools tools from inside this plugin (details below).
 
-**1.2.3** (test build)
+**1.3.0**
+- Release that includes all changes in 1.2.1 to 1.2.3 below.
+
+**1.2.3** (test version)
 - **GRASS – no more freeze/crash on dense networks:** with a small stream threshold (e.g. 100 cells) GRASS printed hundreds of thousands of messages, each sent to the Log tab, which froze and then crashed QGIS. GRASS messages are now limited to the first few dozen (repeats collapsed, progress counters dropped, with a count of the rest), and **Cancel** now stops a running GRASS tool.
 - **GRASS – one GRASS run in Phase 1:** `r.stream.extract` is no longer used; the stream vector is traced from the GRASS stream raster along the drainage directions (100% of stream cells), so GRASS only runs `r.watershed`.
 - The Log window keeps the last 3,000 lines.
 
-**1.2.2** (test build)
+**1.2.2** (test version)
 - **All-DEM subbasins in Phase 1:** a new Phase 1 option, *Create All-DEM subbasins* (on by default), builds `WBT_AllDEM_Subbasins.shp` for the whole DEM straight after the streams, so you can see subbasins before choosing outlets. Phase 2 reuses these subbasins instead of rebuilding them. Untick it for a faster streams-only run.
 - **Phase 2:** the *No outlet* mode is removed — Phase 2 is always outlet-based.
 - **Loading layers:** buttons are now *Load Phase 1 Layers* and *Load Phase 2 Layers*. A file already shown in the map (loaded by the plugin or by you) is refreshed instead of being added again.
 
-**1.2.1** (test build)
+**1.2.1** (test version)
 - **TauDEM – longest flow path:** now computed from D8 flow distance, the same method as WBT and GRASS — the farthest cell from the outlet, traced down to it — for each watershed (nested outlets included) and every subbasin. Previously it searched for a stream cell near the outlet and followed the highest-accumulation neighbour, which gave paths that were too short.
 - **TauDEM – IDs:** watershed and subbasin numbers that start at 0 (TauDEM `gagewatershed` / `streamnet`) are renumbered from 1 so no basin is lost.
 - The dialog and help now read the version from `metadata.txt`.

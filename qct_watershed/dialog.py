@@ -9,7 +9,7 @@ from qgis.PyQt.QtWidgets import (
     QGroupBox, QPushButton, QLabel, QLineEdit, QFileDialog,
     QProgressBar, QTextEdit, QTabWidget, QWidget, QDoubleSpinBox,
     QCheckBox, QMessageBox, QTextBrowser, QSplitter,
-    QRadioButton,
+    QRadioButton, QTableWidget, QTableWidgetItem,
 )
 from qgis.PyQt.QtCore import Qt, QThread, pyqtSignal, QTimer
 from qgis.PyQt.QtGui import QTextCursor
@@ -192,6 +192,8 @@ class WatershedDelineationDialog(QDialog):
         self.tabs.addTab(self._build_phase2_tab(),
                          "Phase 2 — Catchment Delineation")
         self.tabs.addTab(self._build_log_tab(), "Log")
+        self.about_tab = self._build_about_tab()
+        self.tabs.addTab(self.about_tab, "About")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         ll.addWidget(self.tabs)
 
@@ -246,6 +248,11 @@ class WatershedDelineationDialog(QDialog):
             self.help_browser.setHtml(self._help_html_phase1())
         elif idx == 1:
             self.help_browser.setHtml(self._help_html_phase2())
+        elif getattr(self, "about_tab", None) is not None \
+                and self.tabs.widget(idx) is self.about_tab:
+            self.help_browser.setHtml(self._help_html_about())
+            if not self._suite_checked:
+                self._suite_check()
         else:
             self.help_browser.setHtml(self._help_html_log())
         return """
@@ -613,6 +620,312 @@ class WatershedDelineationDialog(QDialog):
         css = self._HELP_CSS
         return (css + self._HELP_HTML_PHASE2).replace(
             "{QCT_VERSION}", _plugin_version())
+
+    def _help_html_about(self):
+        css = self._help_html_log().split("</style>")[0] + "</style>"
+        return css + """
+        <h2>About QCivilTools</h2>
+        <div class="step">
+          This tab lists every QCivilTools tool with the version you have and
+          the newest one available. Click <b>Install</b> or <b>Update</b> next to
+          a tool, or <b>Update all</b>.
+        </div>
+        <h3>What happens when you install or update</h3>
+        <div class="step">
+          You are always asked first. The tool is downloaded from its
+          QCivilTools page on GitHub, checked, and swapped in. The copy it
+          replaces is kept in the <code>qct_plugin_backups</code> folder next to
+          your QGIS plugins folder and is put back if the new version fails to
+          start.
+        </div>
+        <div class="note">
+          Updating this tool or the Plugin Manager takes effect after you
+          restart QGIS.
+        </div>
+        <h3>Test versions</h3>
+        <div class="step">
+          Tick <b>Include test versions</b> to also see newer versions that are
+          still being checked. They are marked “(test)”. Your choice is
+          remembered for all QCivilTools tools.
+        </div>
+        <h3>No internet?</h3>
+        <div class="step">
+          If GitHub cannot be reached, the list that came with this tool is
+          shown and the newest versions are left blank.
+        </div>
+        """
+
+    # ------------------------------------------------------------ About tab
+
+    def _build_about_tab(self):
+        """About: a short introduction to QCivilTools and the current list
+        of QCivilTools tools, each with its installed and newest version and
+        an Install / Update button."""
+        import html as _html
+        from qgis.PyQt.QtWidgets import QAbstractItemView, QHeaderView
+
+        from .core import qct_suite
+
+        self._suite = qct_suite
+        self._suite_rows = []
+        self._suite_busy = False
+        self._suite_checked = False
+        own = qct_suite.read_installed(qct_suite.OWN_FOLDER) or {}
+        if not own.get("author"):
+            # fall back to this plugin's own metadata.txt
+            try:
+                with open(os.path.join(os.path.dirname(__file__), "metadata.txt"),
+                          encoding="utf-8") as fh:
+                    own = qct_suite.parse_metadata(fh.read())
+            except (OSError, qct_suite.SuiteError):
+                pass
+        author = _html.escape(own.get("author", ""))
+        email = _html.escape(own.get("email", ""))
+        tool_name = _html.escape(own.get("name", "QCT Watershed Delineation"))
+
+        w = QWidget()
+        v = QVBoxLayout(w)
+
+        intro = QLabel(
+            f"<b>QCivilTools (QCT)</b> is a free, open-source suite of QGIS "
+            f"plugins for civil and hydraulic engineering design: roads, "
+            f"surfaces, drainage and flood modelling, survey data and CAD "
+            f"exchange. Each tool adds itself to the <b>QCivilTools</b> menu."
+            f"<br>Made by <b>{author}</b>, based on everyday civil design "
+            f"work. Contact: <a href='mailto:{email}'>{email}</a> &middot; "
+            f"Source code and issues: <a href='https://github.com/"
+            f"QCivilTools'>github.com/QCivilTools</a><br>"
+            f"This tool: <b>{tool_name}</b> "
+            f"{_html.escape(_plugin_version())}. Licence: "
+            f"GPL-3.0-or-later."
+        )
+        intro.setWordWrap(True)
+        intro.setOpenExternalLinks(True)
+        intro.setTextFormat(Qt.TextFormat.RichText)
+        v.addWidget(intro)
+
+        columns = ["Tool", "What it does", "Installed", "Latest", "Status", ""]
+        self.suite_table = QTableWidget(0, len(columns))
+        self.suite_table.setHorizontalHeaderLabels(columns)
+        self.suite_table.verticalHeader().hide()
+        self.suite_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.suite_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        self.suite_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self.suite_table.horizontalHeader()
+        for column in range(len(columns)):
+            header.setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.suite_table.itemSelectionChanged.connect(self._suite_show_notes)
+
+        self.suite_notes = QTextBrowser()
+        self.suite_notes.setMaximumHeight(110)
+        self.suite_notes.setPlaceholderText(
+            "Select a tool to see what changed in its newest version.")
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(self.suite_table)
+        splitter.addWidget(self.suite_notes)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 1)
+        v.addWidget(splitter, 1)
+
+        bar = QHBoxLayout()
+        self.btn_suite_check = QPushButton("Check for updates")
+        self.btn_suite_check.setAutoDefault(False)
+        self.btn_suite_check.clicked.connect(
+            lambda _checked=False: self._suite_check())
+        bar.addWidget(self.btn_suite_check)
+        self.btn_suite_update_all = QPushButton("Update all")
+        self.btn_suite_update_all.setAutoDefault(False)
+        self.btn_suite_update_all.setEnabled(False)
+        self.btn_suite_update_all.clicked.connect(
+            lambda _checked=False: self._suite_update_all())
+        bar.addWidget(self.btn_suite_update_all)
+        self.chk_suite_tests = QCheckBox("Include test versions")
+        self.chk_suite_tests.setToolTip(
+            "Also offer test versions: newer, but still being checked. "
+            "Your choice is remembered for all QCivilTools tools.")
+        self.chk_suite_tests.setChecked(qct_suite.include_tests())
+        self.chk_suite_tests.toggled.connect(qct_suite.set_include_tests)
+        self.chk_suite_tests.toggled.connect(self._suite_compare_all)
+        bar.addWidget(self.chk_suite_tests)
+        bar.addStretch(1)
+        self.lbl_suite_status = QLabel(
+            "Click Check for updates to see the newest versions.")
+        bar.addWidget(self.lbl_suite_status)
+        v.addLayout(bar)
+
+        note = QLabel(
+            "Install and Update download the tool from its QCivilTools page "
+            "on GitHub, check it, and swap it in; the copy it replaces is "
+            "kept in the qct_plugin_backups folder next to your QGIS plugins "
+            "folder. Updating this tool (or the Plugin Manager) takes effect "
+            "after restarting QGIS.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+        v.addWidget(note)
+        return w
+
+    def _suite_set_busy(self, busy, text=""):
+        from qgis.PyQt.QtWidgets import QApplication
+
+        self._suite_busy = busy
+        self.btn_suite_check.setEnabled(not busy)
+        self.btn_suite_update_all.setEnabled(
+            not busy and any(r["action"] == "Update"
+                             for r in self._suite_rows))
+        self.suite_table.setEnabled(not busy)
+        if text:
+            self.lbl_suite_status.setText(text)
+        if busy:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        else:
+            QApplication.restoreOverrideCursor()
+        QApplication.processEvents()
+
+    def _suite_check(self):
+        if self._suite_busy:
+            return
+        from qgis.PyQt.QtWidgets import QApplication
+
+        suite = self._suite
+        self._suite_checked = True
+        self._suite_set_busy(True, "Reading the QCivilTools list...")
+        status = ""
+        try:
+            entries, warning = suite.suite_list()
+            if warning:
+                self.append_log(
+                    f"Could not read the current QCivilTools list from "
+                    f"GitHub ({warning}); showing the list that came "
+                    f"with this tool.", "WARNING")
+            feed = {}
+            try:
+                feed = suite.load_feed()
+            except suite.SuiteError as e:
+                self.append_log(
+                    f"Could not read the QCivilTools versions list: {e} "
+                    f"Versions may be out of date.", "WARNING")
+            rows = []
+            for k, entry in enumerate(entries, 1):
+                self.lbl_suite_status.setText(
+                    f"Checking {entry['name']} ({k}/{len(entries)})...")
+                QApplication.processEvents()
+                rows.append(suite.check_plugin(entry, feed))
+            self._suite_rows = rows
+            self._suite_compare_all()
+            updates = sum(r["action"] == "Update" for r in rows)
+            for name, folder, by in suite.find_duplicates(rows):
+                what = ("is also installed" if name == by
+                        else f"is replaced by {by} but is still installed")
+                self.append_log(
+                    f"{name} {what} in the folder '{folder}'. "
+                    f"Uninstall that copy in Plugins > Manage and "
+                    f"Install Plugins.", "WARNING")
+            status = (f"{len(rows)} tools, {updates} update(s) available."
+                      if rows else "No tools found.")
+        finally:
+            self._suite_set_busy(False)
+        self.lbl_suite_status.setText(status)
+
+    def _suite_compare_all(self, *_args):
+        include_tests = self.chk_suite_tests.isChecked()
+        for row in self._suite_rows:
+            self._suite.compare(row, include_tests=include_tests)
+        self._suite_fill_table()
+
+    def _suite_fill_table(self):
+        suite = self._suite
+        table = self.suite_table
+        selected = table.currentRow()
+        table.setRowCount(0)
+        table.setRowCount(len(self._suite_rows))
+        for index, row in enumerate(self._suite_rows):
+            latest = suite.version_text(row["latest"])
+            if latest and row["build"]["test"]:
+                latest += " (test)"
+            values = [row["name"], row["entry"].get("purpose", ""),
+                      suite.version_text(row["installed"]) or "-",
+                      latest or "-", row["status"]]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                if row["action"] == "Update":
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                table.setItem(index, column, item)
+            if row["action"]:
+                button = QPushButton(row["action"])
+                button.setAutoDefault(False)
+                button.clicked.connect(
+                    lambda _checked=False, r=row: self._suite_install([r]))
+                table.setCellWidget(index, 5, button)
+        table.resizeRowsToContents()
+        if 0 <= selected < len(self._suite_rows):
+            table.selectRow(selected)
+        self.btn_suite_update_all.setEnabled(
+            not self._suite_busy
+            and any(r["action"] == "Update" for r in self._suite_rows))
+        self._suite_show_notes()
+
+    def _suite_show_notes(self):
+        index = self.suite_table.currentRow()
+        if not 0 <= index < len(self._suite_rows):
+            self.suite_notes.clear()
+            return
+        row = self._suite_rows[index]
+        link = (f"https://github.com/{row['entry']['owner']}/"
+                f"{row['entry']['repo']}")
+        text = row["notes"] or "No change notes."
+        self.suite_notes.setPlainText(f"{row['name']} - {link}\n\n{text}")
+
+    def _suite_update_all(self):
+        # This tool and the Plugin Manager go last: they need a restart.
+        rows = [r for r in self._suite_rows if r["action"] == "Update"]
+        self._suite_install(sorted(
+            rows, key=lambda r: self._suite.needs_restart(r["folder"])))
+
+    def _suite_install(self, rows):
+        if self._suite_busy or not rows:
+            return
+        suite = self._suite
+        lines = []
+        for r in rows:
+            verb = "Install" if r["installed"] is None else r["action"]
+            test = " (test version)" if r["build"]["test"] else ""
+            lines.append(f"{verb} {r['name']} "
+                         f"{suite.version_text(r['latest'])}{test}")
+            if r["installed"] and r["entry"].get("update_note"):
+                lines.append(f"    {r['entry']['update_note']}")
+            if suite.needs_restart(r["folder"]):
+                lines.append("    Takes effect after restarting QGIS.")
+        answer = QMessageBox.question(
+            self, "QCivilTools", "\n".join(lines) + "\n\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._suite_set_busy(True)
+        try:
+            for r in rows:
+                self.lbl_suite_status.setText(f"Installing {r['name']}...")
+                from qgis.PyQt.QtWidgets import QApplication
+
+                QApplication.processEvents()
+                try:
+                    message = suite.install(r)
+                    self.append_log(f"{r['name']}: {message}", "SUCCESS")
+                except suite.SuiteError as e:
+                    self.append_log(f"{r['name']}: {e}", "ERROR")
+        finally:
+            self._suite_set_busy(False)
+        self._suite_compare_all()
+        self.lbl_suite_status.setText("Done - see the Log tab for details.")
 
     def _help_html_log(self):
         # nosec B608 - static HTML string, not a SQL query

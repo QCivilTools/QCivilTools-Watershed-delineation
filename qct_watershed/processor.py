@@ -186,6 +186,9 @@ class WatershedProcessor:
             if not self.build_alldem_subbasins(params):
                 self._log("All-DEM subbasins could not be created — Phase 1 "
                           "streams are still usable.", "WARNING")
+        if ok:
+            self._write_missing_prj(params.get("output_dir"), os.path.join(
+                params.get("output_dir", ""), "WBT_Filled_DEM.tif"))
         if self._cancelled():
             return False, "Cancelled.", None
         return ok, msg, streams_shp
@@ -509,10 +512,10 @@ class WatershedProcessor:
             step += 1
             self._log("STEP 8/13 — Vectorize Watershed", "STEP")
             watershed_shp = os.path.join(out, "WBT_Watershed_Boundary.shp")
-            ok, msg = self._run_wbt(wbt, [
-                "--run=RasterToVectorPolygons",
-                f"--input={watershed_raster}",
-                f"--output={watershed_shp}"])
+            # GDAL, not WBT RasterToVectorPolygons: WBT writes a basin part
+            # that touches the rest only at a corner as a "hole" outside the
+            # polygon, which gives a wrong (even negative) area.
+            ok, msg = self._polygonize_labels(watershed_raster, watershed_shp)
             if not ok:
                 return False, f"Step 8 failed: {msg}", None
             self._progress(step)
@@ -726,6 +729,9 @@ class WatershedProcessor:
             # Step 13 — All-DEM subbasins are now produced in Phase 1
             self._log("STEP 13/13 — All-DEM subbasins: created in Phase 1 "
                       "(option 'Create All-DEM subbasins').", "INFO")
+            self._write_missing_prj(out, filled_dem if filled_dem and
+                                    os.path.exists(filled_dem) else
+                                    os.path.join(out, "WBT_Filled_DEM.tif"))
             self._progress(13)
 
             # Cleanup temp rasters
@@ -753,6 +759,114 @@ class WatershedProcessor:
     #  Watershed boundary enrichment  —  area + whole-WS LFP attrs
     # ═══════════════════════════════════════════════════════════════
 
+    def _polygonize_labels(self, raster_path, out_shp, field="VALUE"):
+        """
+        One valid (multi-)polygon per label value of an integer raster.
+        Cells are traced edge-connected (always valid rings) and the pieces
+        of each value are then merged, so a part joined only at a corner
+        becomes a separate part of the same feature, never a hole.
+        Fields: FID (1..n) and VALUE (the label).  Returns (ok, msg).
+        """
+        try:
+            from osgeo import gdal as _g, ogr as _o, osr as _s
+            ds = _g.Open(os.path.normpath(raster_path))
+            if ds is None:
+                return False, f"cannot open {raster_path}"
+            band = ds.GetRasterBand(1)
+            srs = _s.SpatialReference()
+            if ds.GetProjection():
+                srs.ImportFromWkt(ds.GetProjection())
+            mem = _o.GetDriverByName("Memory").CreateDataSource("lbl")
+            ml = mem.CreateLayer("lbl", srs=srs, geom_type=_o.wkbPolygon)
+            ml.CreateField(_o.FieldDefn("v", _o.OFTInteger))
+            _g.Polygonize(band, band.GetMaskBand(), ml, 0, [], callback=None)
+            ds = None
+            parts = {}
+            for f in ml:
+                v = f.GetField(0)
+                if v is None or int(v) == 0:
+                    continue
+                g = f.GetGeometryRef()
+                if g is not None:
+                    parts.setdefault(int(v), []).append(g.Clone())
+            mem = None
+            if not parts:
+                return False, "no watershed cells to vectorize"
+            self._delete_shapefile(out_shp)
+            vds = _o.GetDriverByName("ESRI Shapefile").CreateDataSource(
+                os.path.normpath(out_shp))
+            ol = vds.CreateLayer(os.path.splitext(os.path.basename(out_shp))[0],
+                                 srs=srs if srs.ExportToWkt() else None,
+                                 geom_type=_o.wkbMultiPolygon)
+            ol.CreateField(_o.FieldDefn("FID", _o.OFTInteger))
+            ol.CreateField(_o.FieldDefn(field, _o.OFTInteger))
+            for k, v in enumerate(sorted(parts), 1):
+                coll = _o.Geometry(_o.wkbMultiPolygon)
+                for g in parts[v]:
+                    coll.AddGeometry(g)
+                merged = None
+                try:
+                    merged = coll.UnionCascaded()
+                except (RuntimeError, AttributeError):
+                    merged = None
+                if merged is None or merged.IsEmpty():
+                    merged = coll
+                if _o.GT_Flatten(merged.GetGeometryType()) == _o.wkbPolygon:
+                    merged = _o.ForceToMultiPolygon(merged)
+                f = _o.Feature(ol.GetLayerDefn())
+                f.SetField("FID", k)
+                f.SetField(field, v)
+                f.SetGeometry(merged)
+                ol.CreateFeature(f)
+            vds.FlushCache()
+            vds = None
+            self._log(f"  {len(parts)} watershed polygon(s) written.", "SUCCESS")
+            return True, "OK"
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
+            return False, f"polygonize: {exc}"
+
+    # Shapefiles this plugin writes (only these get a .prj added)
+    _OWN_SHP_PREFIXES = ("WBT_", "_tmp_", "outlet_snapped")
+
+    def _write_missing_prj(self, out_dir, ref_raster):
+        """
+        Give every plugin shapefile in out_dir that has no .prj the CRS of
+        ref_raster.  Some WhiteboxTools tools (RasterStreamsToVector) never
+        write one, so QGIS would not know the layer's CRS.
+        """
+        try:
+            from osgeo import gdal as _g, osr as _s
+            if not (out_dir and ref_raster and os.path.exists(ref_raster)):
+                return 0
+            ds = _g.Open(os.path.normpath(ref_raster))
+            wkt = ds.GetProjection() if ds is not None else ""
+            ds = None
+            if not wkt:
+                return 0
+            srs = _s.SpatialReference()
+            srs.ImportFromWkt(wkt)
+            try:
+                esri = srs.ExportToWkt(["FORMAT=WKT1_ESRI"])
+            except (TypeError, RuntimeError):
+                srs.MorphToESRI()
+                esri = srs.ExportToWkt()
+            n = 0
+            for name in os.listdir(out_dir):
+                if not name.lower().endswith(".shp") or \
+                        not name.startswith(self._OWN_SHP_PREFIXES):
+                    continue
+                prj = os.path.join(out_dir, name[:-4] + ".prj")
+                if os.path.exists(prj):
+                    continue
+                with open(prj, "w") as fh:
+                    fh.write(esri)
+                n += 1
+                self._log(f"  {name}: CRS file (.prj) added from the DEM.", "INFO")
+            return n
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
+            self._log(f"  .prj check skipped: {exc}", "WARNING")
+            return 0
+
     def _normalise_lfp_shapefile(self, lfp_shp, gm):
         """
         WhiteboxTools writes LENGTH (and AVG_SLOPE) in raw map units — feet for a
@@ -775,6 +889,18 @@ class WatershedProcessor:
             i_slp = names.index("AVG_SLOPE") if "AVG_SLOPE" in names else -1
             i_up = names.index("UP_ELEV") if "UP_ELEV" in names else -1
             i_dn = names.index("DN_ELEV") if "DN_ELEV" in names else -1
+            # WhiteboxTools declares LENGTH as width 18 with 34 decimals and
+            # AVG_SLOPE as width 8/3: values in metres (or -9999) do not fit
+            # and GDAL warns.  Give both fields a usable width first.
+            for idx, (w, p) in ((i_len, (20, 3)), (i_slp, (12, 4))):
+                if idx < 0:
+                    continue
+                fd = defn.GetFieldDefn(idx)
+                if fd.GetWidth() != w or fd.GetPrecision() != p:
+                    nfd = ogr.FieldDefn(fd.GetNameRef(), ogr.OFTReal)
+                    nfd.SetWidth(w)
+                    nfd.SetPrecision(p)
+                    lyr.AlterFieldDefn(idx, nfd, ogr.ALTER_WIDTH_PRECISION_FLAG)
             lyr.ResetReading()
             for feat in lyr:
                 geom = feat.GetGeometryRef()
@@ -783,11 +909,11 @@ class WatershedProcessor:
                 length_m = gm.length_m(geom)
                 if length_m <= 0:
                     continue
-                feat.SetField(i_len, length_m)
+                feat.SetField(i_len, round(length_m, 3))
                 if i_slp >= 0 and i_up >= 0 and i_dn >= 0:
                     try:
                         dz = float(feat.GetField(i_up)) - float(feat.GetField(i_dn))
-                        feat.SetField(i_slp, dz / length_m * 100.0)
+                        feat.SetField(i_slp, round(dz / length_m * 100.0, 4))
                     except (TypeError, ValueError):
                         pass  # elevation fields not numeric - leave slope as is
                 lyr.SetFeature(feat)
