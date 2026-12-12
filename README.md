@@ -17,7 +17,7 @@
 
 The workflow is split into two phases so you can inspect intermediate results before committing to a full delineation.
 
-> 📦 **Latest release: 1.3.0** ([Releases](../../releases/latest)). Version 1.3.1 in this repository is a test version — see [Changelog](#changelog).
+> 📦 **Latest release: 1.3.0** ([download ZIP](https://github.com/QCivilTools/QCivilTools-Watershed-delineation/raw/main/QCT-Watershed-Delineation-1_3_0.zip)). Version 1.3.1 in this repository is a test version — see [Changelog](#changelog).
 
 > ✅ All output files share the **same CRS as the input DEM** — no manual reprojection needed.
 > ✅ Works in **any CRS** (metres, feet, US survey feet, geographic). Areas and lengths are measured through the CRS and match the QGIS Identify tool — see [Coordinate reference systems](#coordinate-reference-systems).
@@ -93,7 +93,7 @@ Leave the field blank to auto-detect from:
 ## Plugin Installation
 
 ### From ZIP (manual)
-1. Download the latest released ZIP, **[QCT-Watershed-Delineation-1_3_0.zip](https://github.com/QCivilTools/QCivilTools-Watershed-delineation/releases/latest)**, from [Releases](../../releases).
+1. Download the latest released ZIP: **[QCT-Watershed-Delineation-1_3_0.zip](https://github.com/QCivilTools/QCivilTools-Watershed-delineation/raw/main/QCT-Watershed-Delineation-1_3_0.zip)**.
 2. In QGIS: **Plugins → Manage and Install Plugins → Install from ZIP**.
 3. Browse to the downloaded ZIP and click **Install Plugin**.
 4. The plugin appears under **QCivilTools → Watershed Delineation** in the menu bar.
